@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](auron-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](auron-study-guide-zh-CN.epub)
+
 # Apache Auron 原理与核心源码深度导读
 
 > **源码基准**：Apache Auron `10.0.0-SNAPSHOT`（commit `883ecdc`，Rust 2024 Edition，基于定制分支 DataFusion `v55.2.0-auron` 与 Apache Arrow `v59.2.0-auron`）。
