@@ -19,7 +19,7 @@
 - Java 声明 `native` 方法，直接调用动态库里以 `Java_包名_类名_方法名` 格式导出的 Rust/C 函数；
 - Rust 也能通过 `JNIEnv` 指针反向回调 Java 对象的方法（例如读取 Hadoop 输入流、汇报内存水位或调用原位 Hive UDF）。
 
-但每次穿过 JNI 边界，JVM 都必须执行线程状态切换、栈帧保护、安全点（Safepoint）检查与引用表登记，单次跨界调用开销大约在 **几十到上百纳秒**。如果每次只传 1 行数据：
+但每次穿过 JNI 边界，JVM 都必须执行线程状态切换、栈帧保护、安全点（Safepoint，JVM 暂停线程做 GC 等全局操作的检查点）检查与引用表登记，单次跨界调用开销大约在 **几十到上百纳秒**。如果每次只传 1 行数据：
 
 - 处理 1 亿行数据，逐行过 JNI 仅“过安检”就要耗时 `10⁸ × 50 ns = 5 秒`，还不算参数编解码！
 - 如果改为**按批（Batch）过 JNI**，每批 10000 行，1 亿行只需要跨界 **10000 次**，总跨界耗时仅 `10⁴ × 50 ns = 0.5 毫秒`——整整降低了 **10000 倍**！
@@ -60,31 +60,31 @@
 
 ### 1. `auron.proto`：精确编码 27 种原生算子与 Spark 专属扩展
 
-这份跨语言契约定义在 `auron.proto` 中（编译期同时生成 Java 类 `org.apache.auron.protobuf.*` 和 Rust `prost` 结构体）。它的顶层消息是 `TaskDefinition`，包含任务身份（`stage_id`、`partition_id`、`task_id`）以及一棵递归嵌套的 `PhysicalPlanNode` 树。
+这份跨语言契约定义在 `auron.proto` 中（编译期同时生成 Java 类 `org.apache.auron.protobuf.*` 和 Rust Protobuf 编解码库 `prost` 的结构体）。它的顶层消息是 `TaskDefinition`，包含任务身份（`stage_id`、`partition_id`、`task_id`）以及一棵递归嵌套的 `PhysicalPlanNode` 树。
 
 `PhysicalPlanNode` 用 `oneof` 精准覆盖了 Auron（截至 `10.0.0-SNAPSHOT`）支持的全部 **27 种物理算子**：
 
-- **扫描与写入（6 种）**：`ParquetScanExecNode`、`OrcScanExecNode`、`KafkaScanExecNode`（面向 Flink）、`ParquetSinkExecNode`、`OrcSinkExecNode`、`EmptyPartitionsExecNode`；
+- **扫描与写入（6 种）**：`ParquetScanExecNode`、`OrcScanExecNode`、`KafkaScanExecNode`（面向 Flink 读取分布式消息队列 Kafka）、`ParquetSinkExecNode`、`OrcSinkExecNode`、`EmptyPartitionsExecNode`；
 - **单机计算与变换（8 种）**：`ProjectionExecNode`、`FilterExecNode`、`AggExecNode`、`SortExecNode`、`WindowExecNode`、`ExpandExecNode`、`GenerateExecNode`、`LimitExecNode`；
 - **多表连接（4 种）**：`SortMergeJoinExecNode`、`HashJoinExecNode`、`BroadcastJoinBuildHashMapExecNode`、`BroadcastJoinExecNode`；
 - **跨界、Shuffle 与流水线辅助（9 种）**：`ShuffleWriterExecNode`、`RssShuffleWriterExecNode`、`IpcReaderExecNode`、`IpcWriterExecNode`、`FFIReaderExecNode`、`CoalesceBatchesExecNode`、`UnionExecNode`、`RenameColumnsExecNode`、`DebugExecNode`。
 
-表达式层 `PhysicalExprNode` 除了常规算术、比较、逻辑、`Cast`、`CaseWhen`、`InList` 外，还为 Spark 保留了专属扩展编号，例如 `PhysicalSparkUDFWrapperExprNode`（编号 10000）、`PhysicalSparkScalarSubqueryWrapperExprNode`（编号 10001）以及支持 Spark 3.3+ 动态布隆过滤下推的 `BloomFilterMightContainExprNode`（编号 20200）。
+表达式层 `PhysicalExprNode` 除了常规算术、比较、逻辑、`Cast`、`CaseWhen`、`InList` 外，还为 Spark 保留了专属扩展编号，例如 `PhysicalSparkUDFWrapperExprNode`（编号 10000）、`PhysicalSparkScalarSubqueryWrapperExprNode`（编号 10001）以及支持 Spark 3.3+ 动态布隆过滤（Bloom Filter，用紧凑位图快速过滤掉必然不匹配数据的概率结构）下推的 `BloomFilterMightContainExprNode`（编号 20200）。
 
 ### 2. 进程级单例初始化与计划重建
 
 当 Java 侧的 `AuronCallNativeWrapper` 首次调用 `JniBridge.callNative(nativeMemory, logLevel, this)` 进入 Rust 时，系统执行两层动作：
 
-1. **进程级 `OnceCell` 单例初始化（全 Executor 生命周期仅执行一次）**：
+1. **进程级 `OnceCell`（Rust 线程安全的一次性延迟初始化容器）单例初始化（全 Executor 生命周期仅执行一次）**：
    - 初始化 Rust 日志框架（级别由 `spark.auron.native.log.level` 控制，默认 `info`）；
    - 调用 `JavaClasses::init(&env)`，一次性把所有跨语言反射用到的 Java 类引用与方法 ID 缓存进全局静态表；
    - 计算并初始化全局内存管理器：`MemManager::init((nativeMemory × spark.auron.memoryFraction) as usize)`；
    - 构建 DataFusion `SessionContext`，设置目标 `batch_size`（默认 10000），关闭 `parquet.schema_force_view_types` 保持与 Spark 标准 Arrow 字符串类型兼容，并**显式将 `DiskManagerMode` 设为 `Disabled`**（将所有溢写权收归 `auron-memmgr`）。
    - *进程级初始化须知*：由于 `OnceCell` 全局仅初始化一次，`MemManager` 的配额是以**首个进入原生执行的 Task** 传入的 `nativeMemory` 为准的；因此内存相关参数（`memoryFraction`、`batchSize`）必须在启动前通过 `SparkConf` 固定，无法在运行中途动态修改（在 Spark Local / Driver 模式下也会共用同一份单例）。
 2. **Task 级计划重建与 Schema / 类型映射**：
-   - Rust 将传入的 Java `native_wrapper` 升级为可跨线程存活的 `GlobalRef`，回调其 `getRawTaskDefinition()` 拉取 Protobuf 字节数组并解码；
+   - Rust 将传入的 Java `native_wrapper` 升级为可跨线程长期存活的 `GlobalRef`（JNI 全局引用），回调其 `getRawTaskDefinition()` 拉取 Protobuf 字节数组并解码；
    - `PhysicalPlanner::create_plan()` 递归遍历 `PhysicalPlanNode` 树，将其还原为 DataFusion 的 `Arc<dyn ExecutionPlan>` 可执行算子树；
-   - **Spark ↔ Arrow 类型映射**：基础整型/浮点、`Date32`、`Decimal128`（精度 ≤ 38）、微秒级 `Timestamp`（UTC / NTZ 区分）、以及嵌套 `List` / `Map` / `Struct` 均可直接映射为 Arrow 类型；而 `CalendarInterval` 或自定义 `UDT` 等不兼容类型则在计划转换阶段直接触发回退。
+   - **Spark ↔ Arrow 类型映射**：基础整型/浮点、`Date32`、`Decimal128`（精度 ≤ 38）、微秒级 `Timestamp`（协调世界时 UTC 与无时区时间戳 NTZ 区分）、以及嵌套 `List` / `Map` / `Struct` 均可直接映射为 Arrow 类型；而 `CalendarInterval` 或自定义 `UDT`（User-Defined Type，用户自定义类型）等不兼容类型则在计划转换阶段直接触发回退。
    - 最后把创建好的 `NativeExecutionRuntime` 装箱（`Box::into_raw`）转为 `i64` 裸指针返回给 Java 保存，后续所有 `nextBatch(ptr)` 和 `finalizeNative(ptr)` 都凭这个句柄精准定位当前 Task 的原生运行时。
 
 ---
@@ -124,13 +124,13 @@
 
 Auron 为每个正在运行的 Task 创建一个独立的 Tokio 多线程运行时，其工作线程数由 `spark.auron.tokio.worker.threads.per.cpu`（默认 `1`）乘以 `spark.task.cpus`（默认 `1`）决定。这样严格按 Task 分配到的 CPU 核数配线程，避免在 64 核或 128 核大物理机上每个 Task 都起几十个线程引发灾难性的线程爆炸与上下文切换风暴。
 
-但这里藏着一个极其容易踩坑的 JVM 暗礁：**Tokio 工作线程是 Rust 自己创建的 OS 原生线程，不是 Spark 线程池里的线程！** 当这些 Rust 线程回调 JVM 读取 HDFS 文件、执行 Java UDF 或访问 `SparkOnHeapSpillManager` 时，如果没有 Spark 的 `TaskContext`（存在 Java `ThreadLocal` 中）和正确的 `ContextClassLoader`，Hadoop/Spark 内部立刻就会报 `NullPointerException` 或 `ClassNotFoundException`！
+但这里藏着一个极其容易踩坑的 JVM 暗礁：**Tokio 工作线程是 Rust 自己创建的 OS 原生线程，不是 Spark 线程池里的线程！** 当这些 Rust 线程回调 JVM 读取 HDFS（Hadoop 分布式文件系统）文件、执行 Java UDF 或访问 `SparkOnHeapSpillManager` 时，如果没有 Spark 的 `TaskContext`（存在 Java 线程局部变量 `ThreadLocal` 中）和正确的 `ContextClassLoader`（线程上下文类加载器），Hadoop/Spark 内部立刻就会报 `NullPointerException` 或 `ClassNotFoundException`！
 
 Auron 的解法非常干净：在 `NativeExecutionRuntime::start` 阶段（此时仍在 Spark 的 JVM Task 线程上），Rust 先捕获当前线程的 `TaskContext` 和 `ContextClassLoader` 并升级为 `GlobalRef`；然后在构造 Tokio 运行时时注册 **`.on_thread_start(...)` 钩子**——每当一条新的 Tokio 工作线程诞生，第一件事就是自动把这两个对象绑定到自己的 JVM 线程上下文中。这样，哪怕在 1 线程/核的紧凑配置下，Tokio 线程里执行的阻塞 JNI 回调（如读取 Hadoop 文件流或原位 Java UDF）也能像普通 Spark 线程一样安全工作，同时避免多余线程竞争 CPU。
 
 ### 2. `sync_channel(1)`：双边流水线、背压与后台异常传播
 
-Tokio 后台生产者任务先在流启动前**一次性导出 `FFI_ArrowSchema`** 回调 Java 的 `importSchema(ptr)`（整个 Task 复用同一份 `arrowSchema`，无需每批重复导出），随后持续循环调用 `AssertUnwindSafe(stream.next()).catch_unwind().await`，把算好的 `RecordBatch` 送入容量为 **1** 的同步有界通道 `std::sync::mpsc::sync_channel(1)`：
+Tokio 后台生产者任务先在流启动前**一次性导出 `FFI_ArrowSchema`** 回调 Java 的 `importSchema(ptr)`（整个 Task 复用同一份 `arrowSchema`，无需每批重复导出），随后持续循环调用 `AssertUnwindSafe(stream.next()).catch_unwind().await`，把算好的 `RecordBatch` 送入容量为 **1** 的同步有界通道 `std::sync::mpsc::sync_channel(1)`（实现**背压 Backpressure**，即下游消费变慢时向上游反向限流以防内存积压）：
 
 - **流水线重叠与精确内存上界**：`SyncSender::send` 在通道满时会同步阻塞当前工作线程；因此在稳态下，系统中**在途峰值最多同时存在 3 个批次**（JVM 正在消费的 1 批 + 通道槽位里排队的 1 批 + 生产者已算完正阻塞在 `send` 中的 1 批）。既重叠了 I/O 解码与 JVM 消费延迟，又提供了刚性的内存上限；
 - **区分正常结束、异常与任务取消**：当流正常耗尽时，生产者发送 `Ok(None)`，`nextBatch()` 据此返回 `false` 通知 Java 收尾；如果后台任务发生错误或 Panic，`catch_unwind` 捕获后通过错误通道 `err_sender` 上报，并立刻调用 `set_error()` 将异常写入 Java 侧 `AuronCallNativeWrapper`（`loadNextBatch` 的 `finally` 块会优先抛出该异常）；若 Spark 外部取消了任务（`is_task_running()` 返回 `false` 或 `is_finalizing` 置位），生产者立即退出循环停止计算。
@@ -174,11 +174,11 @@ Auron 把每一个跨界返回的 `JObject` 都包裹进了 Rust 结构体 **`Lo
 
 ### 4. `jni_map_error_with_env!`：Java 异常到 Rust `Result` 的无缝翻译
 
-在 JNI 规则下，如果 Rust 回调的 Java 方法抛出了异常，Rust 必须立刻检查并调用 `exception_clear()`，否则在挂起异常状态下继续调用绝大多数 JNI 函数都属于未定义行为（在 `-Xcheck:jni` 下会直接触发致命错误）。Auron 的所有 `jni_call!` / `jni_call_static!` 宏内置了统一的异常翻译器：一旦捕获到 `Error::JavaException`，立刻提取 Java 异常对象、打印完整堆栈、清除 JVM 挂起异常状态，并将其封装为 `DataFusionError::External` 返回，使 Rust 代码可以用标准的 `?` 运算符优雅中断并向上传播错误。
+在 JNI 规则下，如果 Rust 回调的 Java 方法抛出了异常，Rust 必须立刻检查并调用 `exception_clear()`，否则在挂起异常状态下继续调用绝大多数 JNI 函数都属于未定义行为（在 JVM 严格 JNI 校验参数 `-Xcheck:jni` 下会直接触发致命错误）。Auron 的所有 `jni_call!` / `jni_call_static!` 宏内置了统一的异常翻译器：一旦捕获到 `Error::JavaException`，立刻提取 Java 异常对象、打印完整堆栈、清除 JVM 挂起异常状态，并将其封装为 `DataFusionError::External` 返回，使 Rust 代码可以用标准的 `?` 运算符优雅中断并向上传播错误。
 
 ### 5. `handle_unwinded_scope`：Rust Panic 绝对不可穿透 FFI 边界
 
-反过来，如果 Rust 内部发生了 `panic!`（比如数组越界、除零或 `unwrap()` 失败），Rust 的栈展开（Unwinding）一旦穿透 `extern "system"` FFI 边界，在旧版 Rust 中属于未定义行为（UB），在 Rust 1.81+ 中则会直接触发进程 `abort`——无论哪种结果，整个 Spark Executor 进程都会被瞬间杀死！
+反过来，如果 Rust 内部发生了 `panic!`（比如数组越界、除零或 `unwrap()` 失败），Rust 的栈展开（Unwinding）一旦穿透 `extern "system"` FFI 边界，在旧版 Rust 中属于未定义行为（UB，Undefined Behavior），在 Rust 1.81+ 中则会直接触发进程 `abort`——无论哪种结果，整个 Spark Executor 进程都会被瞬间杀死！
 
 因此，Auron 在 `callNative`、`nextBatch`、`finalizeNative` 等全部 JNI 导出入口的最外层，都套上了 **`handle_unwinded_scope`**——底层调用 `std::panic::catch_unwind` 牢牢拦截一切 Rust Panic，提取 Panic 载荷与调用栈，转化为一条标准的 Java `RuntimeException` 抛回给当前 Spark Task！Spark 调度器拿到普通 Java 异常后，就能像处理普通业务报错一样优雅记录日志、释放资源并重试该 Task，**Executor 进程纹丝不动**。
 

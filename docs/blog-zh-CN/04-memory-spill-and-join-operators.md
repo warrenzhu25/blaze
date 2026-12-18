@@ -25,8 +25,8 @@
 
 在一个运行 Auron 的 Spark Executor 容器里，操作系统的 cgroup 内存上限（例如 `16 GB`）被硬生生切成了互不相通的两块领地：
 
-- **JVM 堆内内存（On-Heap）**：例如 `-Xmx6g`，由 JVM GC 和 Spark `TaskMemoryManager` 管辖；
-- **原生堆外内存（Off-Heap / `memoryOverhead`）**：剩余的约 `10 GB`，由 Rust 的分配器（jemalloc/malloc）、Arrow 缓冲区、JVM `DirectByteBuffer`（Netty 网络缓冲）、以及进程代码段/线程栈共同瓜分。
+- **JVM 堆内内存（On-Heap）**：例如 `-Xmx6g`（`-Xmx` 为 JVM 最大堆内存启动参数），由 JVM GC 和 Spark `TaskMemoryManager` 管辖；
+- **原生堆外内存（Off-Heap / `memoryOverhead`）**：剩余的约 `10 GB`，由 Rust 底层分配器（jemalloc 或系统 C 库 `malloc`）、Arrow 缓冲区、JVM `DirectByteBuffer`（Netty 网络缓冲）、以及进程代码段/线程栈共同瓜分。
 
 如果缺乏全局协同，就会同时爆发两个荒诞的现象：
 
@@ -48,7 +48,7 @@ Apache Auron 用一套极其老道的工程组合拳，把这两个死穴一举�
   nativeMemory = totalMemory - Runtime.getRuntime.maxMemory()
 ```
 
-（细节注：`totalMemory` 不包含 `spark.memory.offHeap.size`，这也是官方要求设 `spark.memory.offHeap.enabled=false` 的原因；另外因 JVM `Runtime.maxMemory()` 不含一个 Survivor 区而略小于 `-Xmx`，`nativeMemory` 实际会略大于 `executorMemoryOverhead`。）
+（细节注：`totalMemory` 不包含 `spark.memory.offHeap.size`，这也是官方要求设 `spark.memory.offHeap.enabled=false` 的原因；另外因 JVM `Runtime.maxMemory()` 不含一个 Survivor 区即年轻代幸存者区而略小于 `-Xmx`，`nativeMemory` 实际会略大于 `executorMemoryOverhead`。）
 
 进入 Rust `callNative` 首次初始化时，全局内存管理器 `MemManager` 根据配置 `spark.auron.memoryFraction`（默认 **`0.6`**）划定原生算子的逻辑内存预算池：
 
@@ -80,7 +80,7 @@ Auron 的 **`RuntimeSpillCoordinator`** 采用极优雅的**双水位三区间�
 | :--- | :--- | :--- |
 | **`watermark < L1 (0.8)`** | `SpillAction::DoNotSpill` | 内存充裕，零溢写开销，全速冲吞吐 |
 | **`L1 (0.8) ≤ watermark < L2 (0.9)`** | 若当前没有正在溢写的消费者，则动态选举**当前内存占用最大的单个可溢写大户**执行 `DoSpill`，其余算子继续运行 | **精准放血**：只挑最肥的单个大户释放大块内存，避免小算子产生碎片溢写文件，也不阻塞其他正常 Task |
-| **`watermark ≥ L2 (0.9)`** | 若当前活跃溢写数 `< maxSpillingConsumers (2)`，上报者立即 `DoSpill`；否则返回 `WaitAndRetry(oneshot)` 将该 Task **异步挂起等待** | **紧急限流防 I/O 风暴**：一旦逼近红线，允许最多 2 个算子并发放血，同时把其余试图继续要内存的 Task 温和挂起，等内存降下来再唤醒，彻底刹住内存暴涨车头 |
+| **`watermark ≥ L2 (0.9)`** | 若当前活跃溢写数 `< maxSpillingConsumers (2)`，上报者立即 `DoSpill`；否则返回 `WaitAndRetry(oneshot)`（`oneshot` 为 Tokio 一次性异步唤醒通道）将该 Task **异步挂起等待** | **紧急限流防 I/O 风暴**：一旦逼近红线，允许最多 2 个算子并发放血，同时把其余试图继续要内存的 Task 温和挂起，等内存降下来再唤醒，彻底刹住内存暴涨车头 |
 
 ---
 
@@ -128,13 +128,13 @@ Auron 的 **`RuntimeSpillCoordinator`** 采用极优雅的**双水位三区间�
 - **按分组 Key 形态分派特化哈希表**：不搞“一刀切”的通用泛型键编码，而是按场景特化出三种哈希表：
   - `AggPrimHashMap`：单列基础数值类型（如 `Int64` 用户 ID），直接按原生定长整数做哈希探查，极致缓存友好；
   - `AggBinaryHashMap`：单列字符串或二进制 Key，零额外包装；
-  - `AggRowBasedHashMap`：多列复合 Key，将其编码为 `OwnedKey = SmallVec<[u8; 24]>`——**长度 ≤ 24 字节的复合 Key 直接内联在栈/数组槽位里，零堆分配**！
+  - `AggRowBasedHashMap`：多列复合 Key，将其编码为 `OwnedKey = SmallVec<[u8; 24]>`（`SmallVec` 为小体积栈内联数组）——**长度 ≤ 24 字节的复合 Key 直接内联在栈/数组槽位里，零堆分配**！
 - **Raw Accumulator 原始累加器访问**：消除上游通用累加器大量的虚函数动态分发和 `ScalarValue` 装箱拆箱开销，直接在紧凑的字节槽位上做原地累加。
 - **Partial Skipping（局部聚合智能跳过）**：Spark 的聚合通常分为 Map 端 `Partial`（局部预聚合）和 Reduce 端 `Final`（全局汇总）两阶段。但如果遇到按 `order_id` 或 `device_id` 去重这类**超高基数场景**（100 万行输入有 98 万个唯一 Key），Map 端死磕建哈希表根本压不下 Shuffle 流量，反而白白烧光 CPU 并触发频繁溢写！
   `AggTable` 在处理完 `spark.auron.partialAggSkipping.minRows`（默认 `batchSize × 5 = 50000` 行）后，自动计算去重比例：
   - 若 `唯一 Key 数 ÷ 总行数 > spark.auron.partialAggSkipping.ratio`（默认 **`0.9`**），立即抛出内部信号 `AGG_TRIGGER_PARTIAL_SKIPPING`，将 Partial 聚合切换为**直通模式**，直接把数据透传给 Shuffle 交给 Final 聚合处理；
   - 若开启 `spark.auron.partialAggSkipping.skipSpill=true`（默认 `false`），当 Partial 聚合内存使用率超过 80% 时也会直接跳过，用极小网络带宽换取零溢写稳定运行。
-- **按哈希桶 ID 基数排序（Radix Sort）的外部归并 + 原位 UDAF**：当不可跳过的 Final 聚合触发 `spill()` 时，`AggTable` **并不是对原始 Key 做昂贵的通用比较排序**，而是用 `radix_sort_by_key` 按**哈希桶编号（`bucket_id(key, num_spill_buckets)`）**对内存里的聚合条目做线性时间基数排序，压缩写入 `Spill`（走两级溢写）；回读时用多路归并队列（`RadixQueue`）按桶号顺序流式合并、逐桶重聚合输出最终结果——既比全 Key 比较排序便宜得多，又把归并内存死死锁在单桶范围内！遇到自定义 Spark UDAF 时，则通过 `SparkUDAFWrapper`（配独立 UDAF 内存追踪器）原位完成聚合。
+- **按哈希桶 ID 基数排序（Radix Sort，按位分桶的非比较型线性时间排序算法）的外部归并 + 原位 UDAF**：当不可跳过的 Final 聚合触发 `spill()` 时，`AggTable` **并不是对原始 Key 做昂贵的通用比较排序**，而是用 `radix_sort_by_key` 按**哈希桶编号（`bucket_id(key, num_spill_buckets)`）**对内存里的聚合条目做线性时间基数排序，压缩写入 `Spill`（走两级溢写）；回读时用多路归并队列（`RadixQueue`）按桶号顺序流式合并、逐桶重聚合输出最终结果——既比全 Key 比较排序便宜得多，又把归并内存死死锁在单桶范围内！遇到自定义 Spark UDAF 时，则通过 `SparkUDAFWrapper`（配独立 UDAF 内存追踪器）原位完成聚合。
 
 ### 2. `BroadcastJoinExec`：预建原生 HashMap 与自动退化的分桶 Hybrid Join
 
@@ -157,7 +157,7 @@ Auron 对 Hash/Broadcast Join 的改造包含两大关键机制：
    (若 requiredReservedOrder=true, 附加行号重排保证探测端原序)
 ```
 
-既不用付出全量 `SortMergeJoin` 对两张大表全量排序的昂贵代价，又能把内存占用锁在每组 **`16 MB`**（`spark.auron.hybrid.join.group.mem.threshold`）的安全盒子里。此外，`BroadcastJoinExec` 还原生支持 Spark 特有的 `NullAwareAntiJoin`（处理 `NOT IN` 子查询里的 `NULL` 语义）、`ExistenceJoin` 以及非等值残余过滤条件（`JoinFilter`）。
+既不用付出全量 `SortMergeJoin` 对两张大表全量排序的昂贵代价，又能把内存占用锁在每组 **`16 MB`**（`spark.auron.hybrid.join.group.mem.threshold`）的安全盒子里。此外，`BroadcastJoinExec` 还原生支持 Spark 特有的 `NullAwareAntiJoin`（处理 `NOT IN` 子查询里的 `NULL` 语义）、`ExistenceJoin`（输出布尔标记列指示左表行是否在右表存在匹配）以及非等值残余过滤条件（`JoinFilter`）。
 
 ### 3. `SortMergeJoinExec`：宽表投影下推与流式双指针归并
 
@@ -172,7 +172,7 @@ Auron 对 Hash/Broadcast Join 的改造包含两大关键机制：
 
 除了重算子，Auron 在 `datafusion-ext-exprs` 和 `datafusion-ext-functions` 中补齐了大量 Spark 生产必需的语义细节：
 
-- **浮点 `NaN` / `-0.0` 归一化（`Spark_NormalizeNanAndZero`）**：在 Join Key 和 GroupBy Key 计算前，将 `-0.0` 统一归一化为 `+0.0`，并遵循 Spark 约定将两个 `NaN` 视为相等（标准 IEEE 754 中 `NaN != NaN`）；
+- **浮点 `NaN`（Not a Number，非数字特殊值） / `-0.0` 归一化（`Spark_NormalizeNanAndZero`）**：在 Join Key 和 GroupBy Key 计算前，将 `-0.0` 统一归一化为 `+0.0`，并遵循 Spark 约定将两个 `NaN` 视为相等（国际浮点数标准 IEEE 754 中 `NaN != NaN`）；
 - **精确分区哈希（`Spark_Murmur3Hash`）**：严格复现 Spark 的 `Murmur3Hash(seed=42)` + `pmod`，确保 Rust 侧算出的分区号与 Spark JVM 逐比特完全一致，混排 JVM/原生算子时数据分布绝不错乱；
 - **动态布隆过滤器下推（`BloomFilterMightContainExpr`）**：原生支持 Spark 3.3 引入（3.4+ 默认开启）的运行时动态布隆过滤下推，在 Scan/Filter 阶段提前砍掉绝大部分不匹配的 Join 探测行；
 - **高性能 JSON 提取（`Spark_GetJsonObject`）**：底层接入 Rust 高性能 SIMD JSON 解析库 **`sonic-rs`**，配合失败自动回退 Spark `UDFJson` 的护栏，在埋点宽表解析场景中提速显著。

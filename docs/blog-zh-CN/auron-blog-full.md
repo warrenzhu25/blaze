@@ -20,19 +20,19 @@
 
 ## Apache Auron 原理与架构设计：从零读懂超大规模生产级原生加速引擎
 
-> **独立成书版（7 篇核心正文 + 1 份全景术语词典）**。本文内容基于 **Apache Auron（Incubating）`10.0.0-SNAPSHOT`**（内置定制 DataFusion `v55.2.0-auron` 与 `arrow-rs v59.2.0-auron`）核验撰写。面向普通软件工程师、数仓研发与大数据平台架构师：零前置门槛——不需要 JNI 底层开发经验，也不需要提前熟悉 Apache Arrow 内存规范、DataFusion、Tokio 异步运行时或 Celeborn 内部协议。**无需翻阅源码，仅靠阅读本书即可系统掌握 Apache Auron（前身为快手 Blaze）从硬件直觉、内核机理到生产调优的完整知识体系。**
+> **独立成书版（7 篇核心正文 + 1 份全景术语词典）**。本文内容基于 **Apache Auron（Incubating）`10.0.0-SNAPSHOT`**（内置定制的 Rust 向量化 SQL 引擎框架 DataFusion `v55.2.0-auron` 与 Arrow Rust 实现 `arrow-rs v59.2.0-auron`）核验撰写。面向普通软件工程师、数仓研发与大数据平台架构师：零前置门槛——不需要 JNI（Java Native Interface，Java 与 C/Rust 跨语言互调接口）底层开发经验，也不需要提前熟悉 Apache Arrow（跨语言列式内存数据格式标准）、DataFusion、Tokio 异步运行时（Rust 生态主流异步任务调度框架）或 Apache Celeborn（开源远程 Shuffle 服务）内部协议。**无需翻阅源码，仅靠阅读本书即可系统掌握 Apache Auron（前身为快手 Blaze）从硬件直觉、内核机理到生产调优的完整知识体系。**
 
 ---
 
 ## 为什么值得完整读完本书？
 
-如果你维护过 Spark / Flink 离线数仓与实时计算平台，大概率经历过这些痛点：
+如果你维护过 Apache Spark / Apache Flink（主流分布式批处理与流计算引擎）离线数仓与实时计算平台，大概率经历过这些痛点：
 
-- 集群 CPU 跑满了，任务却慢得像蜗牛，监控里一半时间全耗在 JVM 垃圾回收（GC）、`UnsafeRow` 行存扫描和 Shuffle 序列化上；
-- 百亿行大宽表 Join 或高基数聚合一上线，Executor 动不动就因为堆外内存失控被 Kubernetes 报 `OOMKilled`（Exit 137）或被 YARN 报 `beyond physical memory limits`（`-104` / `143`）强制终止；
-- 听说业界都在用 **Apache Auron（Incubating）**、**Apache DataFusion Comet**、**Apache Gluten** 甚至 **LakeSail** 给 Spark 加速，却始终搞不清：Java 写的 Spark 怎么把算子交给 Rust 跑？跨语言传几百 GB 数据怎么做到零拷贝？遇到存量 Hive UDF 怎么办？对接 Celeborn/Uniffle 远程 Shuffle 时本地盘怎么做到 0 字节写入？上线生产容器内存到底怎么配？
+- 集群 CPU 跑满了，任务却慢得像蜗牛，监控里一半时间全耗在 JVM（Java 虚拟机）垃圾回收（GC，Garbage Collection）、`UnsafeRow`（Spark 紧凑二进制行存格式）扫描和 Shuffle（跨节点按 Key 重新洗牌分发数据）序列化上；
+- 百亿行大宽表 Join（多表关联）或高基数聚合一上线，Executor（Spark 工作节点进程）动不动就因为堆外内存（Off-Heap，JVM 堆外由原生代码直接管理的内存）失控被容器编排平台 Kubernetes（简称 K8s）报 `OOMKilled`（Out-Of-Memory Killed，内存超限被强杀，退出码 Exit 137）或被 Hadoop 资源管理器 YARN 报 `beyond physical memory limits`（`-104` / `143`）强制终止；
+- 听说业界都在用 **Apache Auron（Incubating）**、**Apache DataFusion Comet**、**Apache Gluten** 甚至 **LakeSail** 给 Spark 加速，却始终搞不清：Java 写的 Spark 怎么把算子交给 Rust 跑？跨语言传几百 GB 数据怎么做到零拷贝？遇到存量 Hive UDF（User-Defined Function，用户自定义函数）怎么办？对接 Celeborn / Uniffle 等远程 Shuffle 服务（RSS，Remote Shuffle Service）时本地盘怎么做到 0 字节写入？上线生产容器内存到底怎么配？
 
-本书从**第一性原理（CPU 缓存行、SIMD 宽度、JNI 跨界算术、容器内存模型）**出发，结合清晰的全链路 ASCII 架构图、真实内部协议拆解、竞品横向对比与可直接复制的生产调优模板，带你系统吃透 **Apache Auron** 的核心设计与工程权衡。
+本书从**第一性原理（CPU 缓存行、SIMD 单指令多数据流宽度、JNI 跨界算术、容器内存模型）**出发，结合清晰的全链路 ASCII 架构图、真实内部协议拆解、竞品横向对比与可直接复制的生产调优模板，带你系统吃透 **Apache Auron** 的核心设计与工程权衡。
 
 ---
 
@@ -41,11 +41,11 @@
 | 章节 | 文件 | 核心主题 | 你将搞懂的核心问题 |
 | :--- | :--- | :--- | :--- |
 | 第 00 篇 | [00-why-auron.md](00-why-auron.md) | 为什么需要 Apache Auron | 传统 Spark 性能天花板（缓存行与 SIMD 算术）、Blaze 到 Auron 演进、Auron / Comet / Gluten / LakeSail 全景对比 |
-| 第 01 篇 | [01-spark-plan-conversion-and-fallback.md](01-spark-plan-conversion-and-fallback.md) | 执行计划无缝接管与回退 | `AuronConvertStrategy` 两阶段打标与保序传播、`NativeRDD` 融合、`ConvertToNative` 代码生成、原位 UDF 融合回调、部署入门与运行时失败处理 |
-| 第 02 篇 | [02-jni-bridge-and-arrow-ffi.md](02-jni-bridge-and-arrow-ffi.md) | JVM 与 Rust 的零拷贝通道 | `auron.proto`（27 种算子）、Arrow FFI 所有权与 `release` 闭环、每 Task Tokio + `sync_channel(1)` 背压、`LocalRef` RAII 与 `catch_unwind` 防火墙 |
-| 第 03 篇 | [03-native-shuffle-and-rss.md](03-native-shuffle-and-rss.md) | 原生 Shuffle 与远程 Shuffle 服务 | 全列式压缩 IPC Shuffle（两步提交兼容大端 `.index`）、Reduce 端 `BlockObject` 三级拆包、Celeborn / Uniffle 直推与重试去重 |
-| 第 04 篇 | [04-memory-spill-and-join-operators.md](04-memory-spill-and-join-operators.md) | 超大表 Join 与两级内存溢写 | 逻辑 + `procfs` VMRSS 双视角水位、L1/L2 三区间限流、两级溢写（两级目标：JVM 堆内与本地磁盘）、`AggExec` 与 4096 桶 Hybrid Join |
-| 第 05 篇 | [05-multi-engine-vision-and-tradeoffs.md](05-multi-engine-vision-and-tradeoffs.md) | 多引擎演进与生产选型指南 | `auron-core` + `AuronAdaptor` SPI 多前端一内核架构、`auron-flink-extension` 算子链融合、四大原生引擎选型矩阵与 5 条架构启示 |
+| 第 01 篇 | [01-spark-plan-conversion-and-fallback.md](01-spark-plan-conversion-and-fallback.md) | 执行计划无缝接管与回退 | `AuronConvertStrategy` 两阶段打标与保序传播、`NativeRDD`（原生执行 RDD，弹性分布式数据集）融合、`ConvertToNative` 代码生成、原位 UDF 融合回调、部署入门与运行时失败处理 |
+| 第 02 篇 | [02-jni-bridge-and-arrow-ffi.md](02-jni-bridge-and-arrow-ffi.md) | JVM 与 Rust 的零拷贝通道 | `auron.proto`（27 种算子）、Arrow FFI（外部函数接口，跨语言零拷贝传指针）所有权与 `release` 闭环、每 Task（单分片任务）Tokio + `sync_channel(1)`（容量为 1 的同步通道）背压、`LocalRef`（JNI 局部引用）RAII（作用域自动释放）与 `catch_unwind`（Rust Panic 异常拦截）防火墙 |
+| 第 03 篇 | [03-native-shuffle-and-rss.md](03-native-shuffle-and-rss.md) | 原生 Shuffle 与远程 Shuffle 服务 | 全列式压缩 Arrow IPC（进程间通信二进制格式）Shuffle（两步提交兼容大端 `.index`）、Reduce（下游汇聚）端 `BlockObject` 三级拆包、Celeborn / Uniffle 直推与重试去重 |
+| 第 04 篇 | [04-memory-spill-and-join-operators.md](04-memory-spill-and-join-operators.md) | 超大表 Join 与两级内存溢写 | 逻辑 + `procfs`（Linux `/proc` 虚拟文件系统）VMRSS（进程物理常驻内存）双视角水位、L1/L2 三区间限流、两级溢写（两级目标：JVM 堆内与本地磁盘）、`AggExec` 与 4096 桶 Hybrid Join（混合关联） |
+| 第 05 篇 | [05-multi-engine-vision-and-tradeoffs.md](05-multi-engine-vision-and-tradeoffs.md) | 多引擎演进与生产选型指南 | `auron-core` + `AuronAdaptor` SPI（Java 服务提供者插件接口）多前端一内核架构、`auron-flink-extension` 算子链融合、四大原生引擎选型矩阵与 5 条架构启示 |
 | 第 06 篇 | [06-production-tuning-pitfalls-and-faq.md](06-production-tuning-pitfalls-and-faq.md) | 生产调优、避坑排障与深度 FAQ | 容器内存配比公式（防 K8s 137 / YARN 143）、核验 `spark.auron.*` 调优矩阵、Spark UI `/auron/` 诊断与 6 大故障手册、Top 10 深度 FAQ |
 | 附录 | [glossary.md](glossary.md) | 核心术语全景词典 | 40+ 个 Spark / RSS / Arrow / DataFusion / Rust / JNI / 运维核心术语大白话速查与实战例子 |
 
@@ -92,6 +92,8 @@
                                  v
                 Apache Celeborn / Apache Uniffle (RSS)
 ```
+
+> **图注（首次出现术语速览）**：`Catalyst` 为 Spark SQL 优化器；`AQE`（Adaptive Query Execution）为 Spark 自适应查询执行框架；`auron.proto` 为 Auron 自定义 Protobuf 物理计划协议；`Tokio RT` 为 Tokio 异步运行时；`Panic` 为 Rust 运行时不可恢复错误；`Agg` 为聚合算子、`BHJ`（BroadcastHashJoin）为广播哈希关联、`SMJ`（SortMergeJoin）为排序归并关联；`Spill` 为内存溢写（将超限数据溢出至次级存储）。
 
 ---
 
@@ -147,21 +149,21 @@
 
 光省下内存带宽还不够，算力本身的差距同样惊人。现代服务器 CPU 普遍支持 **SIMD（Single Instruction, Multiple Data，单指令多数据流）** 硬件扩展，例如 Intel/AMD 的 AVX2（256 位宽寄存器，单条指令同时计算 4 个 64 位整数或 8 个 32 位整数）和 AVX-512（512 位宽，单条指令处理 8 个 64 位数值），以及 ARM 服务器的 NEON/SVE。
 
-原生 Spark 虽然通过 **全阶段代码生成（Whole-Stage Codegen）** 把 `Filter -> Project -> HashAggregate` 拼成一段紧凑的 Java 字节码交由 JIT 编译执行，消除了传统火山模型（Volcano Model）的虚函数调用，但它依然是**逐行（Row-at-a-Time）处理的编译执行模型**，而不是按批（Batch-at-a-Time）的列式向量化执行：
+原生 Spark 虽然通过 **全阶段代码生成（Whole-Stage Codegen，简称 WSCG）** 把 `Filter -> Project -> HashAggregate` 拼成一段紧凑的 Java 字节码交由 JIT（Just-In-Time，即时编译器）编译执行，消除了传统火山模型（Volcano Model，每次迭代仅拉取一行的拉模型）的虚函数调用，但它依然是**逐行（Row-at-a-Time）处理的编译执行模型**，而不是按批（Batch-at-a-Time）的列式向量化执行：
 
 1. 循环体里混杂着大量的空值判断（`if (isNull)`）、行偏移解析、哈希表探测和跨列读取，存在大量不可预测的条件分支。一旦 CPU 分支预测失败（Branch Misprediction），一次流水线冲刷就会损失 15～20 个时钟周期。
 2. JVM 的 C2 即时编译器（JIT）面对带有复杂边界检查和 `Unsafe` 指针偏移的行式循环，很难将其自动向量化为 AVX2/AVX-512 指令。
 
-反观基于 Rust + Apache Arrow 的原生向量化引擎：它以**批（`RecordBatch`，Auron 默认 10000 行）**为单位在紧凑的列数组上运行紧凑内核循环。空值判断被拆成独立的位图掩码（Null Bitmap）按位运算，数据数组本身是连续无空洞的原始数值切片。对定长数值计算内核（过滤、算术、聚合累加），LLVM 自动向量化与显式 SIMD 内核可以带来接近 SIMD 宽度量级的吞吐提升；而对哈希探查、变长字符串处理等不易自动向量化的算子，核心收益则主要来自更高的 CPU 缓存局部性、更少的分支预测失败以及零 GC 分配开销。
+反观基于 Rust + Apache Arrow 的原生向量化引擎：它以**批（`RecordBatch`，Auron 默认 10000 行）**为单位在紧凑的列数组上运行紧凑内核循环。空值判断被拆成独立的位图掩码（Null Bitmap）按位运算，数据数组本身是连续无空洞的原始数值切片。对定长数值计算内核（过滤、算术、聚合累加），LLVM（主流底层编译器后端框架）自动向量化与显式 SIMD 内核可以带来接近 SIMD 宽度量级的吞吐提升；而对哈希探查、变长字符串处理等不易自动向量化的算子，核心收益则主要来自更高的 CPU 缓存局部性、更少的分支预测失败以及零 GC 分配开销。
 
 ### 3. JVM 垃圾回收（GC）与双倍内存税
 
 在 TB 级离线数仓作业中，JVM 的内存模型还会带来两笔沉重的“隐形税”：
 
 - **对象膨胀税**：虽然 `UnsafeRow` 尽量避免创建对象，但一旦涉及字符串处理（`UTF8String` 转 Java `String`）、正则表达式、JSON 解析、复杂集合（`Array`/`Map`）或自定义 Hive UDF，JVM 堆内瞬间就会涌现数以亿计的短生命周期对象。在 64 位 JVM 中，哪怕一个只有 10 字节的字符串，加上对象头（12～16 字节）、引用指针和对齐填充，实际占用内存往往高达 48～64 字节，膨胀 4～6 倍。
-- **GC 停顿与长尾毛刺**：当 Executor 堆内存配到 16 GB 甚至 32 GB 时，一旦并发运行多个重聚合或大 Shuffle 任务，G1GC 很容易触发长时间的 Mixed GC 甚至 Full GC（Stop-The-World），导致某个 Task 卡住几十秒，拖慢整个 Stage 的完成时间（长尾效应），甚至引发心跳超时被 Driver 误判为 Executor 失联。
+- **GC 停顿与长尾毛刺**：当 Executor 堆内存配到 16 GB 甚至 32 GB 时，一旦并发运行多个重聚合或大 Shuffle 任务，G1GC（JVM 的 Garbage-First 垃圾回收器）很容易触发长时间的 Mixed GC 甚至 Full GC（Stop-The-World，全局暂停所有业务线程），导致某个 Task 卡住几十秒，拖慢整个 Stage（Spark 调度阶段）的完成时间（长尾效应），甚至引发心跳超时被 Driver（Spark 调度总控进程）误判为 Executor 失联。
 
-而 Rust 编译出的原生机器码完全没有运行时 GC：每一块 Arrow 缓冲区、哈希表槽位、排序暂存区都通过确定的所有权（Ownership）和作用域生命周期（RAII）在逻辑上确定性释放，彻底消除了 GC 停顿毛刺。需要注意的是，逻辑释放并不等于操作系统物理常驻内存（RSS）立即同步回落——底层分配器（如 jemalloc/mimalloc）通常会缓存已释放的内存页以加速后续复用，这也正是第 04 篇 Auron 专门引入 `procfs` 物理 VMRSS 水位监控的核心原因。
+而 Rust 编译出的原生机器码完全没有运行时 GC：每一块 Arrow 缓冲区、哈希表槽位、排序暂存区都通过确定的所有权（Ownership）和作用域生命周期（RAII）在逻辑上确定性释放，彻底消除了 GC 停顿毛刺。需要注意的是，逻辑释放并不等于操作系统物理常驻内存（VMRSS，常简称为 RSS）立即同步回落——底层高性能原生内存分配器（如 jemalloc / mimalloc）通常会缓存已释放的内存页以加速后续复用，这也正是第 04 篇 Auron 专门引入 `procfs` 物理 VMRSS 水位监控的核心原因。
 
 ### 4. 为什么不干脆抛弃 Spark，换一个纯 Rust/C++ 新引擎？
 
@@ -169,9 +171,9 @@
 
 答案非常现实——**存量生态的迁移引力是天文数字**。一家中大型企业的数据平台往往沉淀了：
 
-- 数十万条经过多年业务打磨的 Spark SQL / PySpark ETL 任务；
-- 成千上万个用 Java/Scala 编写的历史 Hive UDF、UDAF、UDTF（内含风控规则、业务解密、私有埋点解析）；
-- 深度定制的 YARN / Kubernetes 资源调度队列、血缘治理、权限鉴权（Ranger/Sentry）、以及与 Iceberg / Hudi / Paimon / Hive Metastore 的集成链路。
+- 数十万条经过多年业务打磨的 Spark SQL / PySpark（Spark Python 接口）ETL（数据抽取、转换与加载）任务；
+- 成千上万个用 Java/Scala 编写的历史 Hive UDF、UDAF（用户自定义聚合函数）、UDTF（用户自定义表生成函数，内含风控规则、业务解密、私有埋点解析）；
+- 深度定制的 YARN / Kubernetes 资源调度队列、血缘治理、权限鉴权（如 Apache Ranger / Sentry），以及与开源湖仓表格式 Iceberg / Hudi / Paimon 和 Hive Metastore（Hive 元数据服务）的集成链路。
 
 让全公司几百个业务团队重写 SQL 和 UDF 是绝对不可能完成的任务。于是，行业不约而同走向了一条最务实的演进路线——**外挂式原生加速（Plugin-based Native Acceleration）**：
 
@@ -183,14 +185,14 @@
 
 ### 1. 出身决定基因：从快手 Blaze 到 Apache Auron
 
-Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是快手在超大规模生产集群中长期打磨并开源的 **Blaze** 项目（2025 年捐赠进入 Apache 软件基金会孵化器并更名为 **Apache Auron**）。在每天处理数十 PB 数据、几十万个核心离线与实时作业的真实集群里，工程师面对的绝不是干干净净的 TPC-H 基准 SQL，而是最严苛的生产现实：
+Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是快手在超大规模生产集群中长期打磨并开源的 **Blaze** 项目（2025 年捐赠进入 Apache 软件基金会孵化器并更名为 **Apache Auron**）。在每天处理数十 PB 数据、几十万个核心离线与实时作业的真实集群里，工程师面对的绝不是干干净净的 TPC-H（国际标准决策支持型 SQL 基准测试）SQL，而是最严苛的生产现实：
 
 - 动辄上百列的超级宽表 Join，且统计信息经常失真（优化器以为小表只有 10 MB，运行时实际数据量却暴涨到数百 MB）；
 - 超过一半的核心 ETL 脚本里夹杂着历史遗留的 Java / Hive UDF；
 - 计算节点普遍走向云原生与存算分离，全面依赖 **Apache Celeborn** 或 **Apache Uniffle** 等远程 Shuffle 服务（RSS）；
-- 容器内存配额卡得很严，一旦堆外内存失控就会被 Kubernetes cgroup OOM Killer（Exit 137）或 YARN NodeManager（`-104` / `143`）强制终止。
+- 容器内存配额卡得很严，一旦堆外内存失控就会被 Kubernetes cgroup（Linux 控制组，负责容器资源隔离与配额限制）OOM Killer（内核内存超限强杀机制，Exit 137）或 YARN NodeManager（YARN 节点管理守护进程，`-104` / `143`）强制终止。
 
-正是这种出身塑造了 Apache Auron 极具辨识度的工程基因：**不追求学术洁癖，一切架构决策服务于生产一线的四个硬指标——稳（防 OOM、降低进程崩溃风险）、快（吃透向量化与 RSS）、省（压低集群核时与内存成本）、全（不因 UDF 断链、兼顾 ORC/Parquet 与多引擎）**。
+正是这种出身塑造了 Apache Auron 极具辨识度的工程基因：**不追求学术洁癖，一切架构决策服务于生产一线的四个硬指标——稳（防 OOM、降低进程崩溃风险）、快（吃透向量化与 RSS）、省（压低集群核时与内存成本）、全（不因 UDF 断链、兼顾 ORC / Parquet 主流列式文件格式与多引擎）**。
 
 ### 2. 四大主流原生加速路线深度横向对比
 
@@ -200,12 +202,12 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
 
 | 对比维度 | Apache Auron（原 Blaze） | Apache DataFusion Comet | Apache Gluten（Velox） |
 | :--- | :--- | :--- | :--- |
-| **底层内核** | Rust（定制 DataFusion `v55.2.0-auron` + 大量自研算子） | Rust（紧跟上游 DataFusion + `datafusion-spark`） | C++（Meta Velox 或 ClickHouse） |
+| **底层内核** | Rust（定制 DataFusion `v55.2.0-auron` + 大量自研算子） | Rust（紧跟上游 DataFusion + `datafusion-spark`） | C++（Meta 开源向量化库 Velox 或列式数据库引擎 ClickHouse） |
 | **核心哲学** | 超大规模生产实用主义，专治 OOM / UDF / RSS 痛点 | 上游优先（Upstream-First），紧贴社区标准反哺 | 多后端抽象，复用大厂 C++ 向量化底座 |
-| **内存安全与稳定性** | 高（Rust 内存安全 + `catch_unwind` 拦截 panic，**显著降低**但不能完全消除进程崩溃风险） | 高（纯 Rust，内存安全） | 较低（C++ 工具链重，越界易导致 Executor Core Dump） |
+| **内存安全与稳定性** | 高（Rust 内存安全 + `catch_unwind` 拦截 panic，**显著降低**但不能完全消除进程崩溃风险） | 高（纯 Rust，内存安全） | 较低（C++ 工具链重，越界易导致 Executor Core Dump 崩溃转储） |
 | **多引擎方向** | 多前端对一内核：Spark（主力）+ Flink 扩展 | 专注 Apache Spark | 主线为 Spark（近期也在孵化实验性 Flink/velox4j 路径） |
 
-> 注：**LakeSail（Sail）** 走了另一条路线：同样基于 Rust + DataFusion，但彻底去除 JVM 与 JNI 边界，用纯 Rust 重写分布式执行引擎并兼容 Spark Connect 协议，因此无法直接复用 JVM 进程内的历史 Java/Hive UDF。
+> 注：**LakeSail（Sail）** 走了另一条路线：同样基于 Rust + DataFusion，但彻底去除 JVM 与 JNI 边界，用纯 Rust 重写分布式执行引擎并兼容 Spark Connect（Spark 客户端-服务端解耦远程协议），因此无法直接复用 JVM 进程内的历史 Java/Hive UDF。
 
 #### 表 2：生产核心能力对比（UDF、内存溢写、RSS 与文件格式）
 
@@ -218,8 +220,8 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
 
 这张对比揭示了三个清晰的行业分水岭：
 
-1. **为什么不用 C++（Gluten/Velox）？** Velox 的单机算力很强，但 C++ 编译依赖重，线上遇到空指针解引用或内存越界会导致整个 Executor 直接发生段错误（SIGSEGV）崩溃。Auron 选择 Rust，靠编译期借用检查消灭绝大多数内存安全缺陷，再辅以 JNI 边界的 `catch_unwind` 防火墙拦截可展开的 Rust Panic（注：`catch_unwind` 无法拦截 `panic=abort`、栈溢出、JNI/Arrow FFI 等 `unsafe` 边界或 LZ4/Zstd 等 C 依赖库中的段错误，也无法拦截分配器 OOM abort，但已将进程级崩溃概率大幅压低）。
-2. **为什么不直接照搬上游 DataFusion（Comet 路线）？** Comet 坚持上游优先非常优雅，升级维护负担轻。但上游 DataFusion 最初是按单机 OLAP 引擎设计的，面对超大规模 Spark 集群里常见的“广播表统计估算偏小暴涨”、“几百列宽表高基数 Partial 聚合”、“大量历史 Hive UDF”和“闲置 JVM 堆内内存借用”等问题，很难要求上游社区为了 Spark 的历史包袱大改架构。Auron 选择了一条更硬核的路：**保留 DataFusion 的 `ExecutionPlan` Trait 与 Arrow 底座，但果断通过定制分支和 `datafusion-ext-plans` 重写核心重算子**。
+1. **为什么不用 C++（Gluten/Velox）？** Velox 的单机算力很强，但 C++ 编译依赖重，线上遇到空指针解引用或内存越界会导致整个 Executor 直接发生段错误（SIGSEGV）崩溃。Auron 选择 Rust，靠编译期借用检查消灭绝大多数内存安全缺陷，再辅以 JNI 边界的 `catch_unwind` 防火墙拦截可展开的 Rust Panic（注：`catch_unwind` 无法拦截 `panic=abort`、栈溢出、JNI/Arrow FFI 等 `unsafe` 边界或 LZ4/Zstd 等高速无损压缩 C 依赖库中的段错误，也无法拦截分配器 OOM abort，但已将进程级崩溃概率大幅压低）。
+2. **为什么不直接照搬上游 DataFusion（Comet 路线）？** Comet 坚持上游优先非常优雅，升级维护负担轻。但上游 DataFusion 最初是按单机 OLAP 引擎设计的，面对超大规模 Spark 集群里常见的“广播表统计估算偏小暴涨”、“几百列宽表高基数 Partial 聚合”、“大量历史 Hive UDF”和“闲置 JVM 堆内内存借用”等问题，很难要求上游社区为了 Spark 的历史包袱大改架构。Auron 选择了一条更硬核的路：**保留 DataFusion 的 `ExecutionPlan` Trait（Rust 接口特征）与 Arrow 底座，但果断通过定制分支和 `datafusion-ext-plans` 重写核心重算子**。
 3. **为什么不直接彻底去 JVM（LakeSail 路线）？** 彻底抛弃 JVM 虽然消除了 JNI 边界，但也同时割断了与存量 Spark 调度器、YARN/K8s 插件、以及海量历史 Java/Hive UDF 的无缝兼容性。对于已经重度投入 Spark 生态的企业来说，Auron 这种“不改一行 SQL、不换调度器、随时可灰度回退”的外挂模式，落地阻力小了两个数量级。
 
 ---
@@ -270,10 +272,10 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
   +----------------------------------------------------------------+
 ```
 
-仔细看这 8 个 Rust Crate 和外围 Java 模块的分工，你会发现 Auron 的边界切得极其干净：
+仔细看这 8 个 Rust Crate（Rust 编译包单元）和外围 Java 模块的分工，你会发现 Auron 的边界切得极其干净：
 
-- **Java/Scala 侧只管“翻译、调度与协同”**：拦截 `SparkPlan`（或 Flink `ExecNodeGraph`）、做成本剪枝与回退决策、把计划序列化成 Protobuf、并在 Rust 需要时提供 JVM 堆内溢写池、Hadoop 文件流或 RSS 客户端推送通道。
-- **Rust 侧只管“极致算力与确定性内存”**：反序列化计划树、在独立的 Tokio 异步运行时里跑 SIMD 向量化算子、通过双水位内存管理器严控容器 RSS、把结果按批通过 Arrow FFI 零拷贝递回 JVM（或在 Shuffle 阶段直接落盘/推向 RSS）。
+- **Java/Scala 侧只管“翻译、调度与协同”**：拦截 `SparkPlan`（或 Flink `ExecNodeGraph`）、做成本剪枝与回退决策、把计划序列化成 Protobuf（Protocol Buffers，Google 开源的高效二进制序列化协议），并在 Rust 需要时提供 JVM 堆内溢写池、Hadoop 文件流或 RSS 客户端推送通道。
+- **Rust 侧只管“极致算力与确定性内存”**：反序列化计划树、在独立的 Tokio 异步运行时里跑 SIMD 向量化算子、通过双水位内存管理器严控容器 RSS、把结果按批通过 Arrow C Data Interface（Arrow 官方跨语言 C 级零拷贝数据接口，即 Arrow FFI）递回 JVM（或在 Shuffle 阶段直接落盘/推向 RSS）。
 
 ### 2. 贯穿全局的三大架构权衡
 
@@ -290,7 +292,7 @@ Apache Gluten 选择了开源跨引擎计划标准 **Substrait** 作为 JVM 与 
 
 在 Rust 侧初始化 DataFusion `SessionContext` 时，Auron 显式传入了 `DiskManagerMode::Disabled`，直接关掉了 DataFusion 自带的落盘管理器。
 
-为什么放着现成的不用？因为 DataFusion 默认的 `MemoryPool` 和 `DiskManager` 是在**单机纯 Rust 视角**下设计的，它既看不见同进程里 JVM 占用的 DirectByteBuffer 和操作系统真实 RSS，也无法利用 JVM 堆内大片闲置的执行内存。Auron 选择自研 `auron-memmgr`，把逻辑内存、JVM Direct 内存、进程物理 RSS 以及 Spark `TaskMemoryManager` 拧成一股绳，才成就了独创的“堆外 → JVM 堆内 → 本地磁盘”两级联动溢写（我们将在第 04 篇彻底拆解）。
+为什么放着现成的不用？因为 DataFusion 默认的 `MemoryPool` 和 `DiskManager` 是在**单机纯 Rust 视角**下设计的，它既看不见同进程里 JVM 占用的 DirectByteBuffer（Java NIO 直接堆外字节缓冲区）和操作系统真实 RSS，也无法利用 JVM 堆内大片闲置的执行内存。Auron 选择自研 `auron-memmgr`，把逻辑内存、JVM Direct 内存、进程物理 RSS 以及 Spark `TaskMemoryManager` 拧成一股绳，才成就了独创的“堆外 → JVM 堆内 → 本地磁盘”两级联动溢写（我们将在第 04 篇彻底拆解）。
 
 #### 权衡 3：宁可保守回退、绝不算错结果，且全程可观测
 
@@ -320,7 +322,7 @@ GROUP BY u.city;
    - Java 通过 `AuronCallNativeWrapper` 发起唯一一次 `JniBridge.callNative(...)`。Rust 侧若是进程首次调用，则通过 `OnceCell` 完成日志、`JavaClasses` 反射缓存、全局 `MemManager` 与 `SessionContext` 初始化；随后用 `PhysicalPlanner` 把 Protobuf 还原成 DataFusion `ExecutionPlan` 树，并拉起该 Task 专属的 Tokio 异步运行时（同时通过 `on_thread_start` 把 Spark 的 `TaskContext` 和 `ClassLoader` 透传给 Tokio 线程）。
 3. **阶段三：原生流式计算与原生 Shuffle（第 03 篇核心）**
    - Tokio 后台线程通过 JNI 回调 JVM 侧的 Hadoop `FileSystem` 输入流（`FSDataInputWrapper`）按需读取 Parquet 列块字节范围，在 Rust 堆外内存中直接解码为 Arrow `RecordBatch`（默认 10000 行），经 SIMD 向量化过滤后送入 `ShuffleWriterExec`（本地模式）或 `RssShuffleWriterExec`（Celeborn/Uniffle 模式）。
-   - Rust 使用与 Spark 完全逐比特一致的 **`pmod(Murmur3Hash(user_id, seed=42), num_partitions)`** 计算目标分区号（确保分桶表、AQE 与混排 JVM 算子语义一致），将同分区数据紧凑重排并用 LZ4/Zstd 压缩为 Arrow IPC 帧。如果开启了 Celeborn，一旦缓冲区触及水位，直接推送给远端 Shuffle Worker 且跳过二次压缩，本地盘 0 字节写入。
+   - Rust 使用与 Spark 完全逐比特一致的 **`pmod(Murmur3Hash(user_id, seed=42), num_partitions)`**（Murmur3 为高速非加密哈希算法）计算目标分区号（确保分桶表、AQE 与混排 JVM 算子语义一致），将同分区数据紧凑重排并用 LZ4/Zstd 压缩为 Arrow IPC 帧。如果开启了 Celeborn，一旦缓冲区触及水位，直接推送给远端 Shuffle Worker 且跳过二次压缩，本地盘 0 字节写入。
 4. **阶段四：Reduce 端大表 Join、聚合与两级溢写（第 04 篇核心）**
    - 下游 Reduce Task 通过 `IpcReaderExec` 流式读取并解压压缩 IPC 帧，直接构造 Arrow `RecordBatch`（全程避免额外的行列转换与 JVM 对象化），喂给定制的 `SortMergeJoinExec`（或自动退化为分桶 Hybrid Join 的 `BroadcastJoinExec`）和 `AggExec`。
    - 如果聚合阶段内存水位突破 L1（80%），`RuntimeSpillCoordinator` 精准选中最大内存消费者，将其压缩溢写到闲置的 JVM 堆内执行内存（`OnHeapSpill`）；若堆内也告急，Spark `TaskMemoryManager` 记账并触发回调，由 `SparkOnHeapSpillManager` 通过 Spark `DiskBlockManager`（或堆内一开始即满时由 Rust `FileSpill`）将数据刷写到本地磁盘，稳稳跑完。
@@ -334,7 +336,7 @@ GROUP BY u.city;
 
 ### 1. 公开基准与生产环境的典型收益区间
 
-结合快手公开的 Blaze/Auron 生产落地实践分享，以及项目仓库内公开的 TPC-DS 基准测试报告：
+结合快手公开的 Blaze/Auron 生产落地实践分享，以及项目仓库内公开的 TPC-DS（国际标准大数据决策支持复杂查询基准测试集）基准测试报告：
 
 - **端到端查询耗时**：包含多表 Join、大分组聚合、排序与宽表扫描的典型数仓 ETL 和分析查询，在公开生产报告与 TPC-DS 测试中通常可获得 **2 倍至 4 倍** 的加速比；部分纯计算密集型算子（如高基数哈希聚合、宽表外部排序、复杂 JSON 提取）单算子收益更为显著。
 - **集群 CPU 核时消耗**：由于大幅减少了 `UnsafeRow` 反序列化、Java 临时对象分配与 GC 停顿，配合高压缩比的列式原生 Shuffle，公开生产落地案例中整体 CPU 核时消耗普遍可降低 **30% 至 50%**（具体收益高度取决于查询计算占比、I/O 比例及 UDF 回退率）。
@@ -368,7 +370,7 @@ GROUP BY u.city;
 
 对于数仓研发和平台运维工程师而言，最理想的原生加速引擎应该像给汽车加装涡轮增压器：**方向盘、仪表盘和驾驶习惯完全不变，业务方一行 SQL 都不用改，但一脚油门下去，任务耗时直接砍半**。
 
-但在 Apache Spark 这样庞大复杂的分布式查询引擎里，做到“自动接管、不断链、不负优化、绝不算错、遇到不支持的还能稳稳兜底”，绝不是写一个遍历算子树的 `if-else` 那么简单。这一篇，我们深入剖析 Apache Auron 的计划转换编译器前端：看它如何借助 Spark 的 `ColumnarRule` 和 AQE 动态介入，如何用两阶段策略引擎防范“乒乓效应”和有序性破坏，如何把连续原生算子无缝融合成单次跨界调用，以及如何用杀手级的**原位 UDF 融合回调**攻克企业数仓最大的落地拦路虎。
+但在 Apache Spark 这样庞大复杂的分布式查询引擎里，做到“自动接管、不断链、不负优化、绝不算错、遇到不支持的还能稳稳兜底”，绝不是写一个遍历算子树的 `if-else` 那么简单。这一篇，我们深入剖析 Apache Auron 的计划转换编译器前端：看它如何借助 Spark 的 `ColumnarRule`（物理计划列式转换扩展规则接口）和 AQE 动态介入，如何用两阶段策略引擎防范“乒乓效应”和有序性破坏，如何把连续原生算子无缝融合成单次跨界调用，以及如何用杀手级的**原位 UDF 融合回调**攻克企业数仓最大的落地拦路虎。
 
 ---
 
@@ -389,9 +391,9 @@ GROUP BY u.city;
 
 传统静态优化器最大的痛点是“瞎猜”：在任务真正跑起来之前，统计信息往往过期甚至缺失，优化器可能误判某张过滤后的表有 50 GB 而选择了昂贵的 `SortMergeJoin`，结果实际过滤完只有 5 MB！
 
-**AQE** 改变了游戏规则：它以 Shuffle 为界把一棵大计划树切成多个独立的 **QueryStage**。每跑完一个上游 Stage，Driver 就能拿到每个分区的**真实字节数和行数**，然后把剩余未执行的物理计划树**重新送进优化器和 `ColumnarRule` 跑一遍**——动态合并碎片小分区、把 `SortMergeJoin` 临时切换成 `BroadcastHashJoin`，或者自动拆分数据倾斜分区。
+**AQE** 改变了游戏规则：它以 Shuffle 为界把一棵大计划树切成多个独立的 **QueryStage（独立查询阶段）**。每跑完一个上游 Stage，Driver 就能拿到每个分区的**真实字节数和行数**，然后把剩余未执行的物理计划树**重新送进优化器和 `ColumnarRule` 跑一遍**——动态合并碎片小分区、把 `SortMergeJoin` 临时切换成 `BroadcastHashJoin`，或者自动拆分数据倾斜分区。
 
-这也解释了为什么 Auron 在注册扩展时，会主动覆盖用户的 AQE 配置，将 `spark.sql.adaptive.enabled` 和 `spark.sql.adaptive.forceApply` 均强制设为 `true`（`forceApply=true` 表示即使计划中没有 Shuffle Exchange 或子查询也强制套用 AQE 包装器）：让每一个 QueryStage 都能基于运行时最真实的计划形态重新执行 Auron 的转换决策。同时，Auron 原生 Shuffle 在 Map 端提交标准的 Spark `MapStatus` 与 `MapOutputStatistics`（见第 03 篇），因此 AQE 的小分区自动合并（Coalesce）、倾斜 Join 拆分（Skew Join）以及 `SMJ → BHJ` 动态切换都能无缝生效；重规划时，已物化的上游 `QueryStageExec`（无论是原生还是 JVM）会被当作稳定边界直接复用其输出结果。
+这也解释了为什么 Auron 在注册扩展时，会主动覆盖用户的 AQE 配置，将 `spark.sql.adaptive.enabled` 和 `spark.sql.adaptive.forceApply` 均强制设为 `true`（`forceApply=true` 表示即使计划中没有 Shuffle Exchange 或子查询也强制套用 AQE 包装器）：让每一个 QueryStage 都能基于运行时最真实的计划形态重新执行 Auron 的转换决策。同时，Auron 原生 Shuffle 在 Map 端提交标准的 Spark `MapStatus`（各分区输出位置元数据）与 `MapOutputStatistics`（分区大小统计，见第 03 篇），因此 AQE 的小分区自动合并（Coalesce）、倾斜 Join 拆分（Skew Join）以及 `SMJ → BHJ` 动态切换都能无缝生效；重规划时，已物化的上游 `QueryStageExec`（无论是原生还是 JVM）会被当作稳定边界直接复用其输出结果。
 
 ### 3. 什么是“回退（Fallback）”与“乒乓效应（Ping-Pong）”？
 
@@ -408,7 +410,7 @@ Spark 历经十余年演进，积累了上百种内置算子、数百个内置�
 
 在深入计划改写原理之前，先看一眼把 Auron 挂进 Spark 集群只需准备哪四件事（更完整的生产调优模板见第 06 篇）：
 
-1. **版本对齐的 Fat JAR**：Apache Auron 通过 `spark-extension-shims-spark` 支持 **Spark 3.0～3.5 及 4.0～4.2**，编译或下载对应 Spark 次版本的胖包（内置 `libauron.so` 动态库）放进 `$SPARK_HOME/jars/`；
+1. **版本对齐的 Fat JAR（包含所有依赖的胖 JAR 包）**：Apache Auron 通过 `spark-extension-shims-spark`（Shims 为版本兼容垫片层，用于隔离不同 Spark 版本的 API 差异）支持 **Spark 3.0～3.5 及 4.0～4.2**，编译或下载对应 Spark 次版本的胖包（内置 `libauron.so` 动态库）放进 `$SPARK_HOME/jars/`；
 2. **注册计划扩展**：`spark.sql.extensions=org.apache.spark.sql.auron.AuronSparkSessionExtension`；
 3. **注册原生 Shuffle**：`spark.shuffle.manager=org.apache.spark.sql.execution.auron.shuffle.AuronShuffleManager`（若用 Celeborn/Uniffle，换为对应的 RSS ShuffleManager）；
 4. **划拨堆外内存**：关闭 `spark.memory.offHeap.enabled=false`，并为 `spark.executor.memoryOverhead` 预留足够堆外空间（入门建议至少 `4096m` 与 `spark.executor.memory=4g` 对半配置）。
@@ -507,11 +509,11 @@ Spark Catalyst 的 `SparkPlan` 允许在不修改原始类源码的前提下，�
 整个“融合”过程甚至不需要专门写一个复杂的 Fusion Pass，而是自然而然发生的：
 
 - **Native 接 Native（整段子树零开销拼接）**：当 `NativeHashAggregate.doExecuteNative()` 运行时，它调用子节点的 `child.executeNative()`，拿到一个 `NativeRDD`。它**并不触发子节点去跑 Rust**，而是把子节点 `NativeRDD` 里携带的 Protobuf `PhysicalPlanNode`（`ParquetScan -> Filter`）直接设为自己 `AggExecNode` 的 `input` 字段，再返回一个新的 `NativeRDD`。无论中间串了 5 个还是 15 个原生算子，最终整段原生高速路只会触发**唯一一次 `callNative()` JNI 调用**，中间数据全程以 Arrow `RecordBatch` 形态留在 Rust 内存里高速流转，完全不经过 JVM。
-- **Native 接 JVM（自动出口适配器，注意此处存在列转行拷贝）**：由于 Auron 原生算子统一对外呈现 `supportsColumnar = false`（避免触发 Spark 自带的 `ColumnarToRowExec` / `RowToColumnarExec` 干扰），当最顶层的原生算子被一个普通 JVM Spark 算子消费时，JVM 算子会直接调用标准 `doExecute()`。`NativeSupports` 将 `doExecute()` 转发给 `doExecuteNative()`——因为 `NativeRDD` 本身继承自 `RDD[InternalRow]`。当 Executor 迭代 `NativeRDD.compute()` 时，它通过 Arrow FFI 零拷贝拿到 `VectorSchemaRoot` 后，再经 `UnsafeProjection` **拷贝并转换**为 `Iterator[InternalRow]`（`UnsafeRow`）交给上层 JVM 算子。至于广播边界（`BroadcastExchange`），当广播端为原生 `NativeBroadcastExchange` 而消费端回退到 JVM 时，通过解码广播的 IPC 批次转行喂给 JVM；反之亦可通过 `ConvertToNative` 接入原生消费端。
+- **Native 接 JVM（自动出口适配器，注意此处存在列转行拷贝）**：由于 Auron 原生算子统一对外呈现 `supportsColumnar = false`（避免触发 Spark 自带的 `ColumnarToRowExec` / `RowToColumnarExec` 干扰），当最顶层的原生算子被一个普通 JVM Spark 算子消费时，JVM 算子会直接调用标准 `doExecute()`。`NativeSupports` 将 `doExecute()` 转发给 `doExecuteNative()`——因为 `NativeRDD` 本身继承自 `RDD[InternalRow]`。当 Executor 迭代 `NativeRDD.compute()` 时，它通过 Arrow FFI 零拷贝拿到 `VectorSchemaRoot`（Arrow Java 中承载单批多列向量的根容器）后，再经 `UnsafeProjection` **拷贝并转换**为 `Iterator[InternalRow]`（`UnsafeRow`）交给上层 JVM 算子。至于广播边界（`BroadcastExchange`），当广播端为原生 `NativeBroadcastExchange` 而消费端回退到 JVM 时，通过解码广播的 IPC 批次转行喂给 JVM；反之亦可通过 `ConvertToNative` 接入原生消费端。
 
 ### 2. JVM 接 Native 的入口桥梁：`ConvertToNativeBase` 与 Row-to-Arrow Codegen
 
-反过来，如果底层数据源是一个只能由 JVM 读取的算子（比如自定义 JDBC 数据源或回退的 JVM 算子），而上层紧跟着 `NativeSort` 或 `NativeAgg`，`AuronConverters` 会在边界自动插入一个 **`ConvertToNative`** 节点（`ConvertToNativeBase`）。
+反过来，如果底层数据源是一个只能由 JVM 读取的算子（比如自定义 JDBC 关系型数据库连接数据源或回退的 JVM 算子），而上层紧跟着 `NativeSort` 或 `NativeAgg`，`AuronConverters` 会在边界自动插入一个 **`ConvertToNative`** 节点（`ConvertToNativeBase`）。
 
 它的工作原理堪称“借道资源表”的教科书范例：
 
@@ -555,17 +557,17 @@ Apache Auron 同样将回退粒度从“算子级”精细缩小到“表达式�
 
 - **多表达式单次融合**：Rust 侧的 `SparkUDFWrapperExpr` 通过 `Callback::Fused { members, use_subexpression_elimination }` 将相邻的多个可融合回退表达式打包成**唯一一次 JNI 回调**；
 - **直接读写 Arrow 向量代码生成**：JVM 侧动态生成 Java 代码，在单次批循环里直接读写输入/输出 Arrow 列向量，省掉中间行对象装配；
-- **公共子表达式消除（CSE）**：如果多个回退表达式共用同一个子表达式，`use_subexpression_elimination` 会自动共享中间计算结果，避免重复计算；
+- **公共子表达式消除（CSE，Common Subexpression Elimination）**：如果多个回退表达式共用同一个子表达式，`use_subexpression_elimination` 会自动共享中间计算结果，避免重复计算；
 - **线程上下文保障**：原位回调直接在 Rust Tokio 工作线程上经 JNI 执行，依赖第 02 篇介绍的 `on_thread_start` 提前透传好的 Spark `TaskContext` 与 `ContextClassLoader`，确保 Hive UDF 加载业务依赖类或读取分布式缓存文件时不报 `ClassNotFoundException`。
 
 ### 3. 保守而精准的语义白名单机制
 
 除了 UDF，Auron 对内置表达式与数据源的转换同样严格把关。几个生产中非常典型的语义护栏值得牢记：
 
-- **默认保守回退的 Decimal 算术运算**：`spark.auron.decimal.arithOp.enabled` 默认为 `false`，因为 Spark 在 Decimal 精度/小数位推导（`spark.sql.decimalOperations.allowPrecisionLoss`）、溢出返 `NULL` 还是按 ANSI 模式抛异常、以及舍入规则上存在极其微妙的边界差异。
-- **默认保守回退的日期时间函数**：`spark.auron.enableNativeDateTimeFunctions` 和 `spark.auron.datetime.extract.enabled` 默认为 `false`，因为不同 Spark 版本在时区夏令时切换、以及历史日历转换（Proleptic Gregorian 历与旧版 Julian 历的 rebasing）上容易产生细微偏差。Auron 宁可默认回退，把选择权留给经过核验的用户按需开启。
-- **JSON 解析出错兜底**：Auron 内置了基于 Rust `sonic-rs` 的极速原生 `get_json_object`（比 Spark JVM 快数倍），但部分脏数据 JSON 格式极其诡异（如非标准转义或畸形引号）。因此默认开启了 `spark.auron.parseJsonError.fallback=true`：原生解析报错时自动回退到 Spark `UDFJson` 兜底，既拿到了 99.9% 正常数据的极速收益，又不怕 0.1% 脏数据把任务跑挂。
-- **大小写转换的 Unicode 版本提示**：`spark.auron.enable.caseconvert.functions` 默认为 `true`（加速 `UPPER`/`LOWER`），但配置说明中明确提醒：由于 Rust 与特定 JDK 内置的 Unicode 标准版本可能存在极少数冷僻字符差异，对跨语种字符有极致一致性要求的作业可单独将其置为 `false`。
+- **默认保守回退的 Decimal 算术运算**：`spark.auron.decimal.arithOp.enabled` 默认为 `false`，因为 Spark 在 Decimal 精度/小数位推导（`spark.sql.decimalOperations.allowPrecisionLoss`）、溢出返 `NULL` 还是按 ANSI 模式（遵循标准 SQL 规范，溢出时直接抛异常）抛异常、以及舍入规则上存在极其微妙的边界差异。
+- **默认保守回退的日期时间函数**：`spark.auron.enableNativeDateTimeFunctions` 和 `spark.auron.datetime.extract.enabled` 默认为 `false`，因为不同 Spark 版本在时区夏令时切换、以及历史日历转换（Proleptic Gregorian 现代公历外推历与旧版 Julian 儒略历的 rebasing 换算）上容易产生细微偏差。Auron 宁可默认回退，把选择权留给经过核验的用户按需开启。
+- **JSON 解析出错兜底**：Auron 内置了基于 SIMD 加速的 Rust JSON 解析库 `sonic-rs` 实现的极速原生 `get_json_object`（比 Spark JVM 快数倍），但部分脏数据 JSON 格式极其诡异（如非标准转义或畸形引号）。因此默认开启了 `spark.auron.parseJsonError.fallback=true`：原生解析报错时自动回退到 Spark `UDFJson` 兜底，既拿到了 99.9% 正常数据的极速收益，又不怕 0.1% 脏数据把任务跑挂。
+- **大小写转换的 Unicode 版本提示**：`spark.auron.enable.caseconvert.functions` 默认为 `true`（加速 `UPPER`/`LOWER`），但配置说明中明确提醒：由于 Rust 与特定 JDK（Java 开发工具包）内置的 Unicode 字符编码标准版本可能存在极少数冷僻字符差异，对跨语种字符有极致一致性要求的作业可单独将其置为 `false`。
 
 ---
 
@@ -577,7 +579,7 @@ Apache Auron 同样将回退粒度从“算子级”精细缩小到“表达式�
 
 Auron 的做法非常克制：核心模块只定义一个极简接口 **`AuronConvertProvider`**，并通过标准 Java **`ServiceLoader`** 动态扫描加载位于 `thirdparty/auron-iceberg`、`thirdparty/auron-hudi` 和 `thirdparty/auron-paimon` 的扩展包。
 
-当 `AuronColumnarOverrides` 执行第 1 步 `prepareExtensionPlans()` 时，各表格式插件会自动识别自己的扫描算子并将其转换为 Auron 原生 Parquet/ORC 扫描。同时，安全护栏依然在线——例如对于 **Iceberg 表**，如果表属性中配置了 `schema.name-mapping.default`（常用于给早期没有 Parquet Field ID 的导入文件做列名与历史别名映射），Auron 会主动保守回退给 Iceberg 原生 Reader，确保列身份与历史别名 100% 准确，并将该原因清晰记录在 `auron.never.convert.reason` 中。
+当 `AuronColumnarOverrides` 执行第 1 步 `prepareExtensionPlans()` 时，各表格式插件会自动识别自己的扫描算子并将其转换为 Auron 原生 Parquet/ORC 扫描。同时，安全护栏依然在线——例如对于 **Iceberg 表**，如果表属性中配置了 `schema.name-mapping.default`（常用于给早期没有 Parquet Field ID 即列元数据唯一编号的导入文件做列名与历史别名映射），Auron 会主动保守回退给 Iceberg 原生 Reader，确保列身份与历史别名 100% 准确，并将该原因清晰记录在 `auron.never.convert.reason` 中。
 
 ### 2. 看得见的加速率：Spark UI 专属 **Auron** 诊断标签页
 
@@ -659,7 +661,7 @@ Auron 内置了 `auron-spark-ui` 模块（默认 `spark.auron.ui.enabled=true`�
 - Java 声明 `native` 方法，直接调用动态库里以 `Java_包名_类名_方法名` 格式导出的 Rust/C 函数；
 - Rust 也能通过 `JNIEnv` 指针反向回调 Java 对象的方法（例如读取 Hadoop 输入流、汇报内存水位或调用原位 Hive UDF）。
 
-但每次穿过 JNI 边界，JVM 都必须执行线程状态切换、栈帧保护、安全点（Safepoint）检查与引用表登记，单次跨界调用开销大约在 **几十到上百纳秒**。如果每次只传 1 行数据：
+但每次穿过 JNI 边界，JVM 都必须执行线程状态切换、栈帧保护、安全点（Safepoint，JVM 暂停线程做 GC 等全局操作的检查点）检查与引用表登记，单次跨界调用开销大约在 **几十到上百纳秒**。如果每次只传 1 行数据：
 
 - 处理 1 亿行数据，逐行过 JNI 仅“过安检”就要耗时 `10⁸ × 50 ns = 5 秒`，还不算参数编解码！
 - 如果改为**按批（Batch）过 JNI**，每批 10000 行，1 亿行只需要跨界 **10000 次**，总跨界耗时仅 `10⁴ × 50 ns = 0.5 毫秒`——整整降低了 **10000 倍**！
@@ -700,31 +702,31 @@ Auron 内置了 `auron-spark-ui` 模块（默认 `spark.auron.ui.enabled=true`�
 
 ### 1. `auron.proto`：精确编码 27 种原生算子与 Spark 专属扩展
 
-这份跨语言契约定义在 `auron.proto` 中（编译期同时生成 Java 类 `org.apache.auron.protobuf.*` 和 Rust `prost` 结构体）。它的顶层消息是 `TaskDefinition`，包含任务身份（`stage_id`、`partition_id`、`task_id`）以及一棵递归嵌套的 `PhysicalPlanNode` 树。
+这份跨语言契约定义在 `auron.proto` 中（编译期同时生成 Java 类 `org.apache.auron.protobuf.*` 和 Rust Protobuf 编解码库 `prost` 的结构体）。它的顶层消息是 `TaskDefinition`，包含任务身份（`stage_id`、`partition_id`、`task_id`）以及一棵递归嵌套的 `PhysicalPlanNode` 树。
 
 `PhysicalPlanNode` 用 `oneof` 精准覆盖了 Auron（截至 `10.0.0-SNAPSHOT`）支持的全部 **27 种物理算子**：
 
-- **扫描与写入（6 种）**：`ParquetScanExecNode`、`OrcScanExecNode`、`KafkaScanExecNode`（面向 Flink）、`ParquetSinkExecNode`、`OrcSinkExecNode`、`EmptyPartitionsExecNode`；
+- **扫描与写入（6 种）**：`ParquetScanExecNode`、`OrcScanExecNode`、`KafkaScanExecNode`（面向 Flink 读取分布式消息队列 Kafka）、`ParquetSinkExecNode`、`OrcSinkExecNode`、`EmptyPartitionsExecNode`；
 - **单机计算与变换（8 种）**：`ProjectionExecNode`、`FilterExecNode`、`AggExecNode`、`SortExecNode`、`WindowExecNode`、`ExpandExecNode`、`GenerateExecNode`、`LimitExecNode`；
 - **多表连接（4 种）**：`SortMergeJoinExecNode`、`HashJoinExecNode`、`BroadcastJoinBuildHashMapExecNode`、`BroadcastJoinExecNode`；
 - **跨界、Shuffle 与流水线辅助（9 种）**：`ShuffleWriterExecNode`、`RssShuffleWriterExecNode`、`IpcReaderExecNode`、`IpcWriterExecNode`、`FFIReaderExecNode`、`CoalesceBatchesExecNode`、`UnionExecNode`、`RenameColumnsExecNode`、`DebugExecNode`。
 
-表达式层 `PhysicalExprNode` 除了常规算术、比较、逻辑、`Cast`、`CaseWhen`、`InList` 外，还为 Spark 保留了专属扩展编号，例如 `PhysicalSparkUDFWrapperExprNode`（编号 10000）、`PhysicalSparkScalarSubqueryWrapperExprNode`（编号 10001）以及支持 Spark 3.3+ 动态布隆过滤下推的 `BloomFilterMightContainExprNode`（编号 20200）。
+表达式层 `PhysicalExprNode` 除了常规算术、比较、逻辑、`Cast`、`CaseWhen`、`InList` 外，还为 Spark 保留了专属扩展编号，例如 `PhysicalSparkUDFWrapperExprNode`（编号 10000）、`PhysicalSparkScalarSubqueryWrapperExprNode`（编号 10001）以及支持 Spark 3.3+ 动态布隆过滤（Bloom Filter，用紧凑位图快速过滤掉必然不匹配数据的概率结构）下推的 `BloomFilterMightContainExprNode`（编号 20200）。
 
 ### 2. 进程级单例初始化与计划重建
 
 当 Java 侧的 `AuronCallNativeWrapper` 首次调用 `JniBridge.callNative(nativeMemory, logLevel, this)` 进入 Rust 时，系统执行两层动作：
 
-1. **进程级 `OnceCell` 单例初始化（全 Executor 生命周期仅执行一次）**：
+1. **进程级 `OnceCell`（Rust 线程安全的一次性延迟初始化容器）单例初始化（全 Executor 生命周期仅执行一次）**：
    - 初始化 Rust 日志框架（级别由 `spark.auron.native.log.level` 控制，默认 `info`）；
    - 调用 `JavaClasses::init(&env)`，一次性把所有跨语言反射用到的 Java 类引用与方法 ID 缓存进全局静态表；
    - 计算并初始化全局内存管理器：`MemManager::init((nativeMemory × spark.auron.memoryFraction) as usize)`；
    - 构建 DataFusion `SessionContext`，设置目标 `batch_size`（默认 10000），关闭 `parquet.schema_force_view_types` 保持与 Spark 标准 Arrow 字符串类型兼容，并**显式将 `DiskManagerMode` 设为 `Disabled`**（将所有溢写权收归 `auron-memmgr`）。
    - *进程级初始化须知*：由于 `OnceCell` 全局仅初始化一次，`MemManager` 的配额是以**首个进入原生执行的 Task** 传入的 `nativeMemory` 为准的；因此内存相关参数（`memoryFraction`、`batchSize`）必须在启动前通过 `SparkConf` 固定，无法在运行中途动态修改（在 Spark Local / Driver 模式下也会共用同一份单例）。
 2. **Task 级计划重建与 Schema / 类型映射**：
-   - Rust 将传入的 Java `native_wrapper` 升级为可跨线程存活的 `GlobalRef`，回调其 `getRawTaskDefinition()` 拉取 Protobuf 字节数组并解码；
+   - Rust 将传入的 Java `native_wrapper` 升级为可跨线程长期存活的 `GlobalRef`（JNI 全局引用），回调其 `getRawTaskDefinition()` 拉取 Protobuf 字节数组并解码；
    - `PhysicalPlanner::create_plan()` 递归遍历 `PhysicalPlanNode` 树，将其还原为 DataFusion 的 `Arc<dyn ExecutionPlan>` 可执行算子树；
-   - **Spark ↔ Arrow 类型映射**：基础整型/浮点、`Date32`、`Decimal128`（精度 ≤ 38）、微秒级 `Timestamp`（UTC / NTZ 区分）、以及嵌套 `List` / `Map` / `Struct` 均可直接映射为 Arrow 类型；而 `CalendarInterval` 或自定义 `UDT` 等不兼容类型则在计划转换阶段直接触发回退。
+   - **Spark ↔ Arrow 类型映射**：基础整型/浮点、`Date32`、`Decimal128`（精度 ≤ 38）、微秒级 `Timestamp`（协调世界时 UTC 与无时区时间戳 NTZ 区分）、以及嵌套 `List` / `Map` / `Struct` 均可直接映射为 Arrow 类型；而 `CalendarInterval` 或自定义 `UDT`（User-Defined Type，用户自定义类型）等不兼容类型则在计划转换阶段直接触发回退。
    - 最后把创建好的 `NativeExecutionRuntime` 装箱（`Box::into_raw`）转为 `i64` 裸指针返回给 Java 保存，后续所有 `nextBatch(ptr)` 和 `finalizeNative(ptr)` 都凭这个句柄精准定位当前 Task 的原生运行时。
 
 ---
@@ -764,13 +766,13 @@ Auron 内置了 `auron-spark-ui` 模块（默认 `spark.auron.ui.enabled=true`�
 
 Auron 为每个正在运行的 Task 创建一个独立的 Tokio 多线程运行时，其工作线程数由 `spark.auron.tokio.worker.threads.per.cpu`（默认 `1`）乘以 `spark.task.cpus`（默认 `1`）决定。这样严格按 Task 分配到的 CPU 核数配线程，避免在 64 核或 128 核大物理机上每个 Task 都起几十个线程引发灾难性的线程爆炸与上下文切换风暴。
 
-但这里藏着一个极其容易踩坑的 JVM 暗礁：**Tokio 工作线程是 Rust 自己创建的 OS 原生线程，不是 Spark 线程池里的线程！** 当这些 Rust 线程回调 JVM 读取 HDFS 文件、执行 Java UDF 或访问 `SparkOnHeapSpillManager` 时，如果没有 Spark 的 `TaskContext`（存在 Java `ThreadLocal` 中）和正确的 `ContextClassLoader`，Hadoop/Spark 内部立刻就会报 `NullPointerException` 或 `ClassNotFoundException`！
+但这里藏着一个极其容易踩坑的 JVM 暗礁：**Tokio 工作线程是 Rust 自己创建的 OS 原生线程，不是 Spark 线程池里的线程！** 当这些 Rust 线程回调 JVM 读取 HDFS（Hadoop 分布式文件系统）文件、执行 Java UDF 或访问 `SparkOnHeapSpillManager` 时，如果没有 Spark 的 `TaskContext`（存在 Java 线程局部变量 `ThreadLocal` 中）和正确的 `ContextClassLoader`（线程上下文类加载器），Hadoop/Spark 内部立刻就会报 `NullPointerException` 或 `ClassNotFoundException`！
 
 Auron 的解法非常干净：在 `NativeExecutionRuntime::start` 阶段（此时仍在 Spark 的 JVM Task 线程上），Rust 先捕获当前线程的 `TaskContext` 和 `ContextClassLoader` 并升级为 `GlobalRef`；然后在构造 Tokio 运行时时注册 **`.on_thread_start(...)` 钩子**——每当一条新的 Tokio 工作线程诞生，第一件事就是自动把这两个对象绑定到自己的 JVM 线程上下文中。这样，哪怕在 1 线程/核的紧凑配置下，Tokio 线程里执行的阻塞 JNI 回调（如读取 Hadoop 文件流或原位 Java UDF）也能像普通 Spark 线程一样安全工作，同时避免多余线程竞争 CPU。
 
 ### 2. `sync_channel(1)`：双边流水线、背压与后台异常传播
 
-Tokio 后台生产者任务先在流启动前**一次性导出 `FFI_ArrowSchema`** 回调 Java 的 `importSchema(ptr)`（整个 Task 复用同一份 `arrowSchema`，无需每批重复导出），随后持续循环调用 `AssertUnwindSafe(stream.next()).catch_unwind().await`，把算好的 `RecordBatch` 送入容量为 **1** 的同步有界通道 `std::sync::mpsc::sync_channel(1)`：
+Tokio 后台生产者任务先在流启动前**一次性导出 `FFI_ArrowSchema`** 回调 Java 的 `importSchema(ptr)`（整个 Task 复用同一份 `arrowSchema`，无需每批重复导出），随后持续循环调用 `AssertUnwindSafe(stream.next()).catch_unwind().await`，把算好的 `RecordBatch` 送入容量为 **1** 的同步有界通道 `std::sync::mpsc::sync_channel(1)`（实现**背压 Backpressure**，即下游消费变慢时向上游反向限流以防内存积压）：
 
 - **流水线重叠与精确内存上界**：`SyncSender::send` 在通道满时会同步阻塞当前工作线程；因此在稳态下，系统中**在途峰值最多同时存在 3 个批次**（JVM 正在消费的 1 批 + 通道槽位里排队的 1 批 + 生产者已算完正阻塞在 `send` 中的 1 批）。既重叠了 I/O 解码与 JVM 消费延迟，又提供了刚性的内存上限；
 - **区分正常结束、异常与任务取消**：当流正常耗尽时，生产者发送 `Ok(None)`，`nextBatch()` 据此返回 `false` 通知 Java 收尾；如果后台任务发生错误或 Panic，`catch_unwind` 捕获后通过错误通道 `err_sender` 上报，并立刻调用 `set_error()` 将异常写入 Java 侧 `AuronCallNativeWrapper`（`loadNextBatch` 的 `finally` 块会优先抛出该异常）；若 Spark 外部取消了任务（`is_task_running()` 返回 `false` 或 `is_finalizing` 置位），生产者立即退出循环停止计算。
@@ -814,11 +816,11 @@ Auron 把每一个跨界返回的 `JObject` 都包裹进了 Rust 结构体 **`Lo
 
 ### 4. `jni_map_error_with_env!`：Java 异常到 Rust `Result` 的无缝翻译
 
-在 JNI 规则下，如果 Rust 回调的 Java 方法抛出了异常，Rust 必须立刻检查并调用 `exception_clear()`，否则在挂起异常状态下继续调用绝大多数 JNI 函数都属于未定义行为（在 `-Xcheck:jni` 下会直接触发致命错误）。Auron 的所有 `jni_call!` / `jni_call_static!` 宏内置了统一的异常翻译器：一旦捕获到 `Error::JavaException`，立刻提取 Java 异常对象、打印完整堆栈、清除 JVM 挂起异常状态，并将其封装为 `DataFusionError::External` 返回，使 Rust 代码可以用标准的 `?` 运算符优雅中断并向上传播错误。
+在 JNI 规则下，如果 Rust 回调的 Java 方法抛出了异常，Rust 必须立刻检查并调用 `exception_clear()`，否则在挂起异常状态下继续调用绝大多数 JNI 函数都属于未定义行为（在 JVM 严格 JNI 校验参数 `-Xcheck:jni` 下会直接触发致命错误）。Auron 的所有 `jni_call!` / `jni_call_static!` 宏内置了统一的异常翻译器：一旦捕获到 `Error::JavaException`，立刻提取 Java 异常对象、打印完整堆栈、清除 JVM 挂起异常状态，并将其封装为 `DataFusionError::External` 返回，使 Rust 代码可以用标准的 `?` 运算符优雅中断并向上传播错误。
 
 ### 5. `handle_unwinded_scope`：Rust Panic 绝对不可穿透 FFI 边界
 
-反过来，如果 Rust 内部发生了 `panic!`（比如数组越界、除零或 `unwrap()` 失败），Rust 的栈展开（Unwinding）一旦穿透 `extern "system"` FFI 边界，在旧版 Rust 中属于未定义行为（UB），在 Rust 1.81+ 中则会直接触发进程 `abort`——无论哪种结果，整个 Spark Executor 进程都会被瞬间杀死！
+反过来，如果 Rust 内部发生了 `panic!`（比如数组越界、除零或 `unwrap()` 失败），Rust 的栈展开（Unwinding）一旦穿透 `extern "system"` FFI 边界，在旧版 Rust 中属于未定义行为（UB，Undefined Behavior），在 Rust 1.81+ 中则会直接触发进程 `abort`——无论哪种结果，整个 Spark Executor 进程都会被瞬间杀死！
 
 因此，Auron 在 `callNative`、`nextBatch`、`finalizeNative` 等全部 JNI 导出入口的最外层，都套上了 **`handle_unwinded_scope`**——底层调用 `std::panic::catch_unwind` 牢牢拦截一切 Rust Panic，提取 Panic 载荷与调用栈，转化为一条标准的 Java `RuntimeException` 抛回给当前 Spark Task！Spark 调度器拿到普通 Java 异常后，就能像处理普通业务报错一样优雅记录日志、释放资源并重试该 Task，**Executor 进程纹丝不动**。
 
@@ -879,13 +881,13 @@ Auron 在这里设计了三层互补的批大小控制机制：
 
 当任务规模扩大到 `2000 Map × 2000 Reduce` 时，总共会产生 **400 万个逻辑 Shuffle 块**！灾难随之而来：
 
-- **随机小 I/O 打爆磁盘**：如果单次 Shuffle 总量 2 TB，平均每个块只有 `2 TB ÷ 400 万 ≈ 500 KB`。成百上千个 Reduce 并发随机 Seek 读取几百 KB 的碎片块，机械硬盘瞬间 IOPS 见底，连 NVMe SSD 也会严重抖动；
-- **行式序列化 + GC 吞吐黑洞**：原生 Spark 在 Shuffle 边界必须把每行 `UnsafeRow` 经 Java/Kryo 序列化流写入缓冲区并压缩。由于同一列的数据在行存里被隔得很远，压缩率偏低，且序列化/反序列化在典型重 Shuffle 作业中常占掉可观的 CPU 时间；
+- **随机小 I/O 打爆磁盘**：如果单次 Shuffle 总量 2 TB，平均每个块只有 `2 TB ÷ 400 万 ≈ 500 KB`。成百上千个 Reduce 并发随机 Seek 读取几百 KB 的碎片块，机械硬盘瞬间 IOPS（每秒磁盘读写次数）见底，连 NVMe SSD（高速协议固态硬盘）也会严重抖动；
+- **行式序列化 + GC 吞吐黑洞**：原生 Spark 在 Shuffle 边界必须把每行 `UnsafeRow` 经 Java / Kryo（Java 高性能二进制序列化框架）序列化流写入缓冲区并压缩。由于同一列的数据在行存里被隔得很远，压缩率偏低，且序列化/反序列化在典型重 Shuffle 作业中常占掉可观的 CPU 时间；
 - **存算耦合引发 `FetchFailed` 雪崩**：只要有一台计算节点因为磁盘写满、硬件故障或云上 Spot 抢占式实例被回收而下线，它本地盘上保存的所有上游 Shuffle 文件瞬间丢失，导致下游几十个 Reduce Task 集体报 `FetchFailedException`，触发整个上游 Stage 大面积重算！
 
 ### 2. 什么是 RSS（Remote Shuffle Service，远程 Shuffle 服务）？
 
-为了根治本地盘 I/O 风暴和存算耦合，业界诞生了 **RSS（远程 Shuffle 服务）**，两大开源代表正是 **Apache Celeborn**（源自阿里云 EMR Remote Shuffle Service）和 **Apache Uniffle**（原 Firestorm）。
+为了根治本地盘 I/O 风暴和存算耦合，业界诞生了 **RSS（远程 Shuffle 服务）**，两大开源代表正是 **Apache Celeborn**（源自阿里云 EMR 云托管大数据平台的 Remote Shuffle Service）和 **Apache Uniffle**（原 Firestorm）。
 
 RSS 的核心思想极其直白——**把 Shuffle 中间数据彻底从计算节点剥离，推给专门的远端 Shuffle Worker 集群统一聚合存储**：
 
@@ -908,7 +910,7 @@ RSS 的核心思想极其直白——**把 Shuffle 中间数据彻底从计算�
 
 1. JVM 侧通过 Spark 原生的 `IndexShuffleBlockResolver` 拿到目标文件路径，构造临时路径 `.data.tmp` 和 `.index.tmp`；
 2. 将这两个路径填入上游原生计划树顶部的 `ShuffleWriterExecNode` Protobuf 节点中，调用 `NativeHelper.executeNativePlan(...)` 启动整条 Map Stage 原生流水线（注意：整个 Map 阶段的数据都在 Rust 里直接扫表、过滤、聚合后落盘，返回给 JVM 的是一个空迭代器！）；
-3. **两步提交兼容 Spark 大端 `.index` 协议**：Rust 写出的临时索引文件 `.index.tmp` 包含 `N + 1` 个 8 字节**小端序**累计偏移量（首个分区起始偏移恒为 `0`）。JVM 侧读取 `.index.tmp` 依次相减算出每个 Reduce 分区的准确长度 `partitionLengths`，随后调用 `Shims.get.commit(...)`（底层调用 Spark 原生 `IndexShuffleBlockResolver.writeMetadataFileAndCommit`）——**由 Spark 自己把最终 `.index` 文件重写为标准大端序（Big-Endian `N + 1` 个 `Long`）**并提交 `MapStatus`！正是这步两阶段提交，保证了 Auron 本地 Shuffle 与 Spark External Shuffle Service（ESS）和 AQE 分区统计完全兼容。
+3. **两步提交兼容 Spark 大端 `.index` 协议**：Rust 写出的临时索引文件 `.index.tmp` 包含 `N + 1` 个 8 字节**小端序**（低位字节存低地址）累计偏移量（首个分区起始偏移恒为 `0`）。JVM 侧读取 `.index.tmp` 依次相减算出每个 Reduce 分区的准确长度 `partitionLengths`，随后调用 `Shims.get.commit(...)`（底层调用 Spark 原生 `IndexShuffleBlockResolver.writeMetadataFileAndCommit`）——**由 Spark 自己把最终 `.index` 文件重写为标准大端序（Big-Endian，高位字节存低地址，`N + 1` 个 `Long`）**并提交 `MapStatus`！正是这步两阶段提交，保证了 Auron 本地 Shuffle 与 Spark External Shuffle Service（ESS，独立常驻的外部 Shuffle 服务）和 AQE 分区统计完全兼容。
 
 而在 Rust 内部，`ShuffleWriterExec` 会根据下游分区数智能分流：
 
@@ -945,7 +947,7 @@ Map 端省下了行序列化，到了 Reduce 端，Auron 如何避免 Spark 默�
 | 探测优先级 | 底层物理来源 | `BlockObject` 透传给 Rust 的内容 | 拷贝次数与性能优势 |
 | :--- | :--- | :--- | :--- |
 | **第 1 级：`FileSegment`** | 数据块就在本机磁盘（本地 Shuffle 块） | 仅透传 `(filePath, offset, length)` 三个标量 | **零 JVM 拷贝**：Rust `IpcReaderExec` 直接用系统调用 `File::open` + `seek` 直读内核页缓存 |
-| **第 2 级：`ByteBuffer`** | 底层已是 Netty `DirectByteBuffer` 或堆外块 | 直接透传 `DirectByteBuffer` 引用 | **零内存拷贝**：Rust 用 `jni_get_direct_buffer!` 直接拿到堆外裸指针切片解码 |
+| **第 2 级：`ByteBuffer`** | 底层已是 Netty（Java 高性能网络通信框架）`DirectByteBuffer` 或堆外块 | 直接透传 `DirectByteBuffer` 引用 | **零内存拷贝**：Rust 用 `jni_get_direct_buffer!` 直接拿到堆外裸指针切片解码 |
 | **第 3 级：`ReadableByteChannel`** | 远端网络流、加密流或特殊压缩流 | 包装为 Java `ReadableByteChannel` | **通用兜底**：Rust 按固定缓冲区批量 `read`，保证任意环境下绝不报错 |
 
 Rust 侧的 **`IpcReaderExec`** 拿到 `BlockObject` 迭代器后，通过 `IpcCompressionReader` 流式解压还原出一个个 Arrow `RecordBatch`（注：如果集群开启了 `spark.io.encryption.enabled=true` 传输加密，Spark 的 `serializerManager.wrapStream` 会套上加密流，此时拆包会自动落到第 3 级 `ReadableByteChannel` 兜底安全读取），再经过 `BatchCoalescer` 合并成标准大批次喂给下游算子。
@@ -1007,7 +1009,7 @@ Celeborn 客户端默认会对推送的数据再做一次 LZ4/Zstd 压缩。但 
 
 细心的读者可能会问：“数据在 Map Task 还没结束时就已经推给远端 RSS Worker 了，如果该 Task 中途失败重试或者触发了 Speculation（推测执行），不会读到重复脏数据吗？”
 
-答案靠的是 RSS 协议层的**Attempt 级去重与原子提交**：每次推送都携带了编码后的 `encodedAttemptId`（Celeborn）或 `taskAttemptId`（Uniffle）；只有当某个 Map Attempt 真正成功完成并向 RSS Master 发送 `mapperEnd` 确认提交后，该 Attempt 的分区数据才对 Reduce 端可见，失败或落败的 Attempt 块会被 Reduce 端直接过滤丢弃。
+答案靠的是 RSS 协议层的**Attempt（单次任务执行尝试）级去重与原子提交**：每次推送都携带了编码后的 `encodedAttemptId`（Celeborn）或 `taskAttemptId`（Uniffle）；只有当某个 Map Attempt 真正成功完成并向 RSS Master 发送 `mapperEnd` 确认提交后，该 Attempt 的分区数据才对 Reduce 端可见，失败或落败的 Attempt 块会被 Reduce 端直接过滤丢弃。
 
 此外，在内存规划上需留意：**RSS 客户端自身也有推送缓冲**（例如 Celeborn 的 Push Netty DirectBuffer 或 Uniffle 的 `WriteBufferManager`），它们分别占用 JVM 堆外 Direct Memory 或 JVM 堆内内存——这也正是第 04 篇 Auron 将 JVM `DirectByteBuffer` 计入逻辑内存水位分子的重要原因。
 
@@ -1046,7 +1048,7 @@ Celeborn 客户端默认会对推送的数据再做一次 LZ4/Zstd 压缩。但 
 
 ### 2. 适用边界与注意事项
 
-- **极小数据的轻量 Shuffle**：如果 Shuffle 总量只有几十 MB、分区数不到几十个，本地盘操作系统的 Page Cache 已经极快，强行切远程 RSS 反而会引入一次跨机网络往返，此时本地原生 Shuffle 往往更快。
+- **极小数据的轻量 Shuffle**：如果 Shuffle 总量只有几十 MB、分区数不到几十个，本地盘操作系统的 Page Cache（Linux 内核页缓存，将热文件缓存在空闲内存中）已经极快，强行切远程 RSS 反而会引入一次跨机网络往返，此时本地原生 Shuffle 往往更快。
 - **RSS 客户端与服务端版本强对齐**：Celeborn（0.5 vs 0.6）与 Uniffle 的网络协议和 `ShuffleClientImpl` 签名演进较快，编译和部署时必须使用与集群 RSS 服务端严格匹配的 `thirdparty/auron-celeborn-*` 或 `auron-uniffle` 适配包。
 - **Shuffle 压缩算法选择**：Auron 原生 Shuffle 复用 `spark.io.compression.codec`（默认 `lz4`）与 `spark.io.compression.zstd.level`（默认 `1`）。CPU 充裕、网络或 RSS 磁盘带宽紧张的集群，可切换为 `zstd`（Level 1～3）换取更低的网络与存储成本；CPU 吃紧的集群保持 `lz4` 吞吐最高。
 
@@ -1092,8 +1094,8 @@ Celeborn 客户端默认会对推送的数据再做一次 LZ4/Zstd 压缩。但 
 
 在一个运行 Auron 的 Spark Executor 容器里，操作系统的 cgroup 内存上限（例如 `16 GB`）被硬生生切成了互不相通的两块领地：
 
-- **JVM 堆内内存（On-Heap）**：例如 `-Xmx6g`，由 JVM GC 和 Spark `TaskMemoryManager` 管辖；
-- **原生堆外内存（Off-Heap / `memoryOverhead`）**：剩余的约 `10 GB`，由 Rust 的分配器（jemalloc/malloc）、Arrow 缓冲区、JVM `DirectByteBuffer`（Netty 网络缓冲）、以及进程代码段/线程栈共同瓜分。
+- **JVM 堆内内存（On-Heap）**：例如 `-Xmx6g`（`-Xmx` 为 JVM 最大堆内存启动参数），由 JVM GC 和 Spark `TaskMemoryManager` 管辖；
+- **原生堆外内存（Off-Heap / `memoryOverhead`）**：剩余的约 `10 GB`，由 Rust 底层分配器（jemalloc 或系统 C 库 `malloc`）、Arrow 缓冲区、JVM `DirectByteBuffer`（Netty 网络缓冲）、以及进程代码段/线程栈共同瓜分。
 
 如果缺乏全局协同，就会同时爆发两个荒诞的现象：
 
@@ -1115,7 +1117,7 @@ Apache Auron 用一套极其老道的工程组合拳，把这两个死穴一举�
   nativeMemory = totalMemory - Runtime.getRuntime.maxMemory()
 ```
 
-（细节注：`totalMemory` 不包含 `spark.memory.offHeap.size`，这也是官方要求设 `spark.memory.offHeap.enabled=false` 的原因；另外因 JVM `Runtime.maxMemory()` 不含一个 Survivor 区而略小于 `-Xmx`，`nativeMemory` 实际会略大于 `executorMemoryOverhead`。）
+（细节注：`totalMemory` 不包含 `spark.memory.offHeap.size`，这也是官方要求设 `spark.memory.offHeap.enabled=false` 的原因；另外因 JVM `Runtime.maxMemory()` 不含一个 Survivor 区即年轻代幸存者区而略小于 `-Xmx`，`nativeMemory` 实际会略大于 `executorMemoryOverhead`。）
 
 进入 Rust `callNative` 首次初始化时，全局内存管理器 `MemManager` 根据配置 `spark.auron.memoryFraction`（默认 **`0.6`**）划定原生算子的逻辑内存预算池：
 
@@ -1147,7 +1149,7 @@ Auron 的 **`RuntimeSpillCoordinator`** 采用极优雅的**双水位三区间�
 | :--- | :--- | :--- |
 | **`watermark < L1 (0.8)`** | `SpillAction::DoNotSpill` | 内存充裕，零溢写开销，全速冲吞吐 |
 | **`L1 (0.8) ≤ watermark < L2 (0.9)`** | 若当前没有正在溢写的消费者，则动态选举**当前内存占用最大的单个可溢写大户**执行 `DoSpill`，其余算子继续运行 | **精准放血**：只挑最肥的单个大户释放大块内存，避免小算子产生碎片溢写文件，也不阻塞其他正常 Task |
-| **`watermark ≥ L2 (0.9)`** | 若当前活跃溢写数 `< maxSpillingConsumers (2)`，上报者立即 `DoSpill`；否则返回 `WaitAndRetry(oneshot)` 将该 Task **异步挂起等待** | **紧急限流防 I/O 风暴**：一旦逼近红线，允许最多 2 个算子并发放血，同时把其余试图继续要内存的 Task 温和挂起，等内存降下来再唤醒，彻底刹住内存暴涨车头 |
+| **`watermark ≥ L2 (0.9)`** | 若当前活跃溢写数 `< maxSpillingConsumers (2)`，上报者立即 `DoSpill`；否则返回 `WaitAndRetry(oneshot)`（`oneshot` 为 Tokio 一次性异步唤醒通道）将该 Task **异步挂起等待** | **紧急限流防 I/O 风暴**：一旦逼近红线，允许最多 2 个算子并发放血，同时把其余试图继续要内存的 Task 温和挂起，等内存降下来再唤醒，彻底刹住内存暴涨车头 |
 
 ---
 
@@ -1195,13 +1197,13 @@ Auron 的 **`RuntimeSpillCoordinator`** 采用极优雅的**双水位三区间�
 - **按分组 Key 形态分派特化哈希表**：不搞“一刀切”的通用泛型键编码，而是按场景特化出三种哈希表：
   - `AggPrimHashMap`：单列基础数值类型（如 `Int64` 用户 ID），直接按原生定长整数做哈希探查，极致缓存友好；
   - `AggBinaryHashMap`：单列字符串或二进制 Key，零额外包装；
-  - `AggRowBasedHashMap`：多列复合 Key，将其编码为 `OwnedKey = SmallVec<[u8; 24]>`——**长度 ≤ 24 字节的复合 Key 直接内联在栈/数组槽位里，零堆分配**！
+  - `AggRowBasedHashMap`：多列复合 Key，将其编码为 `OwnedKey = SmallVec<[u8; 24]>`（`SmallVec` 为小体积栈内联数组）——**长度 ≤ 24 字节的复合 Key 直接内联在栈/数组槽位里，零堆分配**！
 - **Raw Accumulator 原始累加器访问**：消除上游通用累加器大量的虚函数动态分发和 `ScalarValue` 装箱拆箱开销，直接在紧凑的字节槽位上做原地累加。
 - **Partial Skipping（局部聚合智能跳过）**：Spark 的聚合通常分为 Map 端 `Partial`（局部预聚合）和 Reduce 端 `Final`（全局汇总）两阶段。但如果遇到按 `order_id` 或 `device_id` 去重这类**超高基数场景**（100 万行输入有 98 万个唯一 Key），Map 端死磕建哈希表根本压不下 Shuffle 流量，反而白白烧光 CPU 并触发频繁溢写！
   `AggTable` 在处理完 `spark.auron.partialAggSkipping.minRows`（默认 `batchSize × 5 = 50000` 行）后，自动计算去重比例：
   - 若 `唯一 Key 数 ÷ 总行数 > spark.auron.partialAggSkipping.ratio`（默认 **`0.9`**），立即抛出内部信号 `AGG_TRIGGER_PARTIAL_SKIPPING`，将 Partial 聚合切换为**直通模式**，直接把数据透传给 Shuffle 交给 Final 聚合处理；
   - 若开启 `spark.auron.partialAggSkipping.skipSpill=true`（默认 `false`），当 Partial 聚合内存使用率超过 80% 时也会直接跳过，用极小网络带宽换取零溢写稳定运行。
-- **按哈希桶 ID 基数排序（Radix Sort）的外部归并 + 原位 UDAF**：当不可跳过的 Final 聚合触发 `spill()` 时，`AggTable` **并不是对原始 Key 做昂贵的通用比较排序**，而是用 `radix_sort_by_key` 按**哈希桶编号（`bucket_id(key, num_spill_buckets)`）**对内存里的聚合条目做线性时间基数排序，压缩写入 `Spill`（走两级溢写）；回读时用多路归并队列（`RadixQueue`）按桶号顺序流式合并、逐桶重聚合输出最终结果——既比全 Key 比较排序便宜得多，又把归并内存死死锁在单桶范围内！遇到自定义 Spark UDAF 时，则通过 `SparkUDAFWrapper`（配独立 UDAF 内存追踪器）原位完成聚合。
+- **按哈希桶 ID 基数排序（Radix Sort，按位分桶的非比较型线性时间排序算法）的外部归并 + 原位 UDAF**：当不可跳过的 Final 聚合触发 `spill()` 时，`AggTable` **并不是对原始 Key 做昂贵的通用比较排序**，而是用 `radix_sort_by_key` 按**哈希桶编号（`bucket_id(key, num_spill_buckets)`）**对内存里的聚合条目做线性时间基数排序，压缩写入 `Spill`（走两级溢写）；回读时用多路归并队列（`RadixQueue`）按桶号顺序流式合并、逐桶重聚合输出最终结果——既比全 Key 比较排序便宜得多，又把归并内存死死锁在单桶范围内！遇到自定义 Spark UDAF 时，则通过 `SparkUDAFWrapper`（配独立 UDAF 内存追踪器）原位完成聚合。
 
 ### 2. `BroadcastJoinExec`：预建原生 HashMap 与自动退化的分桶 Hybrid Join
 
@@ -1224,7 +1226,7 @@ Auron 对 Hash/Broadcast Join 的改造包含两大关键机制：
    (若 requiredReservedOrder=true, 附加行号重排保证探测端原序)
 ```
 
-既不用付出全量 `SortMergeJoin` 对两张大表全量排序的昂贵代价，又能把内存占用锁在每组 **`16 MB`**（`spark.auron.hybrid.join.group.mem.threshold`）的安全盒子里。此外，`BroadcastJoinExec` 还原生支持 Spark 特有的 `NullAwareAntiJoin`（处理 `NOT IN` 子查询里的 `NULL` 语义）、`ExistenceJoin` 以及非等值残余过滤条件（`JoinFilter`）。
+既不用付出全量 `SortMergeJoin` 对两张大表全量排序的昂贵代价，又能把内存占用锁在每组 **`16 MB`**（`spark.auron.hybrid.join.group.mem.threshold`）的安全盒子里。此外，`BroadcastJoinExec` 还原生支持 Spark 特有的 `NullAwareAntiJoin`（处理 `NOT IN` 子查询里的 `NULL` 语义）、`ExistenceJoin`（输出布尔标记列指示左表行是否在右表存在匹配）以及非等值残余过滤条件（`JoinFilter`）。
 
 ### 3. `SortMergeJoinExec`：宽表投影下推与流式双指针归并
 
@@ -1239,7 +1241,7 @@ Auron 对 Hash/Broadcast Join 的改造包含两大关键机制：
 
 除了重算子，Auron 在 `datafusion-ext-exprs` 和 `datafusion-ext-functions` 中补齐了大量 Spark 生产必需的语义细节：
 
-- **浮点 `NaN` / `-0.0` 归一化（`Spark_NormalizeNanAndZero`）**：在 Join Key 和 GroupBy Key 计算前，将 `-0.0` 统一归一化为 `+0.0`，并遵循 Spark 约定将两个 `NaN` 视为相等（标准 IEEE 754 中 `NaN != NaN`）；
+- **浮点 `NaN`（Not a Number，非数字特殊值） / `-0.0` 归一化（`Spark_NormalizeNanAndZero`）**：在 Join Key 和 GroupBy Key 计算前，将 `-0.0` 统一归一化为 `+0.0`，并遵循 Spark 约定将两个 `NaN` 视为相等（国际浮点数标准 IEEE 754 中 `NaN != NaN`）；
 - **精确分区哈希（`Spark_Murmur3Hash`）**：严格复现 Spark 的 `Murmur3Hash(seed=42)` + `pmod`，确保 Rust 侧算出的分区号与 Spark JVM 逐比特完全一致，混排 JVM/原生算子时数据分布绝不错乱；
 - **动态布隆过滤器下推（`BloomFilterMightContainExpr`）**：原生支持 Spark 3.3 引入（3.4+ 默认开启）的运行时动态布隆过滤下推，在 Scan/Filter 阶段提前砍掉绝大部分不匹配的 Join 探测行；
 - **高性能 JSON 提取（`Spark_GetJsonObject`）**：底层接入 Rust 高性能 SIMD JSON 解析库 **`sonic-rs`**，配合失败自动回退 Spark `UDFJson` 的护栏，在埋点宽表解析场景中提速显著。
@@ -1290,11 +1292,11 @@ Auron 对 Hash/Broadcast Join 的改造包含两大关键机制：
 在几乎所有中大型互联网与金融企业的数据平台上，**Apache Spark** 和 **Apache Flink** 都是不可或缺的“左右护法”：
 
 - **Spark** 稳居离线数仓 ETL、海量历史回溯与多表复杂分析的霸主地位；
-- **Flink** 统治实时流计算（秒级大屏、实时风控特征、CDC 入湖），同时依托 Flink Batch 模式，越来越多地承担“流批一体”的批处理作业。
+- **Flink** 统治实时流计算（秒级大屏、实时风控特征、CDC 数据库变更数据捕获入湖），同时依托 Flink Batch 模式，越来越多地承担“流批一体”的批处理作业。
 
 耐人寻味的是，尽管两者的上层调度模型与作业形态迥异，它们在单机物理执行层面却共用着**一模一样的 JVM 病根**：行式数据布局缓存利用率低、缺乏 SIMD 向量化吞吐、以及高并发下的对象膨胀与 GC 停顿。
 
-过去几年，行业里为了给不同引擎做原生加速，普遍走的是“烟囱式”路线：给 Spark 维护一套加速器，给 Presto 另起炉灶维护一套 C++ Prestissimo，给 Flink 再从零开发一套原生插件。对企业的基础设施团队而言，这是极高昂的重复劳动——**同样的 Parquet/ORC 扫描优化、同样的 SIMD JSON/日期函数实现、同样的内存防 OOM 溢写调度，要在两三套完全不同的代码库里写三遍、修三遍 Bug、跟进三套发版周期**！
+过去几年，行业里为了给不同引擎做原生加速，普遍走的是“烟囱式”路线：给 Spark 维护一套加速器，给开源交互式 SQL 引擎 Presto 另起炉灶维护一套 C++ 原生引擎 Prestissimo（基于 Velox），给 Flink 再从零开发一套原生插件。对企业的基础设施团队而言，这是极高昂的重复劳动——**同样的 Parquet/ORC 扫描优化、同样的 SIMD JSON/日期函数实现、同样的内存防 OOM 溢写调度，要在两三套完全不同的代码库里写三遍、修三遍 Bug、跟进三套发版周期**！
 
 ### 2. 什么是 Java SPI（Service Provider Interface）解耦模式？
 
@@ -1304,11 +1306,11 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 
 - 核心层只定义**抽象接口**（比如 `AuronAdaptor`），声明“我需要宿主引擎告诉我怎么读配置、怎么拿当前线程上下文、怎么申请本地溢写文件、怎么加载动态库”；
 - 每个具体引擎的适配包（`spark-extension` 或 `auron-flink-extension`）各自编写实现类，并在 JAR 包的 `META-INF/services/` 目录下放一个纯文本声明文件；
-- 运行时，`ServiceLoader` 会枚举类路径上**所有**声明的 `AuronAdaptorProvider` 实现，而 `AuronAdaptor.getInstance()` 会选取**首个发现的 Provider**完成初始化（因此部署时切勿把 Spark 扩展包与 Flink 扩展包同时混放进同一个 Classpath）。核心层代码里连一行 `import org.apache.spark.*` 或 `import org.apache.flink.*` 都不需要出现！
+- 运行时，`ServiceLoader` 会枚举类路径上**所有**声明的 `AuronAdaptorProvider` 实现，而 `AuronAdaptor.getInstance()` 会选取**首个发现的 Provider**完成初始化（因此部署时切勿把 Spark 扩展包与 Flink 扩展包同时混放进同一个 Classpath 类加载路径）。核心层代码里连一行 `import org.apache.spark.*` 或 `import org.apache.flink.*` 都不需要出现！
 
 ### 3. 镜像对比：Gluten 的“一前端多后端” vs Auron 的“多前端一内核”
 
-如果把 Apache Gluten（注：Gluten 近期也在孵化基于 velox4j 的实验性 Flink 路径，但当前主线仍是 Spark）和 Apache Auron 的抽象方向放在一起对照，会发现两者构成了极具代表性的架构对比：
+如果把 Apache Gluten（注：Gluten 近期也在孵化基于 Velox Java 绑定库 velox4j 的实验性 Flink 路径，但当前主线仍是 Spark）和 Apache Auron 的抽象方向放在一起对照，会发现两者构成了极具代表性的架构对比：
 
 ```text
   [ Apache Gluten: 一对多后端 ]       [ Apache Auron: 多前端一内核 ]
@@ -1343,7 +1345,7 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 打开 `auron-core` 的职责清单，你会发现它把跨语言通信最脏最累的活全部包圆了：
 
 - **`JniBridge`**：统一的 JNI 原生方法声明（`callNative`、`nextBatch`、`finalizeNative`、`onExit`）、全局资源表（`putResource` / `getResource`，供 `FFIReaderExec` 和 RSS 写入器跨界按 ID 取对象）、以及 Rust 回调读取配置与线程上下文的静态入口；
-- **`AuronCallNativeWrapper`**：统一的原生执行生命周期包装器，负责懒加载 `libauron` 动态库、注册 JVM ShutdownHook、封装 `loadNextBatch` 的 Arrow FFI 零拷贝导入与异常检查；
+- **`AuronCallNativeWrapper`**：统一的原生执行生命周期包装器，负责懒加载 `libauron` 动态库、注册 JVM ShutdownHook（进程退出前自动清理钩子）、封装 `loadNextBatch` 的 Arrow FFI 零拷贝导入与异常检查；
 - **`AuronConfiguration`**：引擎无关的核心配置基类（如 `auron.batchSize`、`auron.memoryFraction`、`auron.tokio.worker.threads.per.cpu`、双水位 `watermarkL1/L2`、`maxSpillingConsumers`），子类只需把它们映射到各自的配置体系（Spark 加上 `spark.` 前缀读取 `SparkConf`/`SQLConf`，Flink 读取 `Configuration`）；
 - **统一扩展接口**：`OnHeapSpillManager`（堆内溢写管理器接口）与 `AuronUDFWrapperContext`（原位 UDF 回调上下文接口）。
 
@@ -1389,7 +1391,7 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 
 1. **图级算子链融合（`AuronOperatorFusionProcessor`）**：Flink 的物理执行图由 `ExecNode` 组成。`AuronStreamPlanner` 安装了图级处理器 `AuronOperatorFusionProcessor`，它会扫描整张 `ExecNodeGraph`，把连续支持原生执行的算子（如 `KafkaScan`、`Calc`、`Agg` 等）通过 `FlinkNodeConverterFactory` 和 `NativePlanFusionBuilder` 合并成一个原生融合算子，直接编码成与 Spark 完全一致的 `PhysicalPlanNode` Protobuf。
 2. **原生数据源与引擎前缀函数隔离**：`auron.proto` 中编号 26 的 **`KafkaScanExecNode`** 正是为 Flink 准备的原生 Kafka 扫描算子。而在函数层（`datafusion-ext-functions`），为避免 Spark SQL 与 Flink SQL 的细微语义互相污染，Auron 采用**引擎前缀命名隔离**——Spark 专有函数以 `Spark_*` 开头，Flink 专有函数以 `Flink_*` 开头（如 `Flink_UnixTimestamp`、`Flink_UnixTimestampNow`）。
-3. **流式语义边界与演进现状**：与离线批处理不同，Flink 流计算还涉及 **Keyed State 状态后端、Checkpoint/Savepoint 精确一次容错、Watermark 事件时间与 Retraction（回撤流 `RowKind`）**，且在原生与 JVM 算子边界存在 Flink `RowData ↔ Arrow` 的行转列/列转行成本。因此，目前 Spark 仍是 Auron 在超大规模生产集群中的绝对主力；而 `auron-flink-extension` 已跑通从 Planner 融合到 `libauron` 执行的完整闭环，当前重点覆盖批模式及无状态/微批友好的 `Calc`、`Agg`、`KafkaScan` 场景，复杂的有状态流式 Checkpoint 与全量 Changelog 回撤仍处于持续演进阶段。
+3. **流式语义边界与演进现状**：与离线批处理不同，Flink 流计算还涉及 **Keyed State（按 Key 分区维护的流式状态后端）、Checkpoint/Savepoint（周期性容错检查点与手动升级保存点）精确一次容错、Watermark（事件时间水位线）与 Retraction（回撤流 `RowKind`）**，且在原生与 JVM 算子边界存在 Flink `RowData ↔ Arrow` 的行转列/列转行成本。因此，目前 Spark 仍是 Auron 在超大规模生产集群中的绝对主力；而 `auron-flink-extension` 已跑通从 Planner 融合到 `libauron` 执行的完整闭环，当前重点覆盖批模式及无状态/微批友好的 `Calc`、`Agg`、`KafkaScan` 场景，复杂的有状态流式 Checkpoint 与全量 Changelog（流式变更日志）回撤仍处于持续演进阶段。
 
 ---
 
@@ -1467,7 +1469,7 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 
 上线 Auron 踩过的第一大坑，90% 以上都源于**沿用了原版 JVM Spark 的“大堆内、小堆外”内存配法**。
 
-在原版 Spark 里，大家习惯把一个 16 GB 容器配成 `executor.memory = 14g`、`memoryOverhead = 2g`（Spark 默认 `memoryOverhead` 仅为 `max(384 MB, 0.1 × executor.memory)`，在 K8s 非 JVM 模式下为 `0.4`）。如果直接拿这套配置跑 Auron，由于 Rust 算子全部吃的是 `memoryOverhead` 里的堆外空间，2 GB 的堆外空间根本施展不开，不仅会高频触发溢写，还极易因为未记账内存或分配器碎片导致容器被强杀——在 **Kubernetes / 严格 cgroup 环境下通常表现为 `OOMKilled`（Exit Code 137）**，而在 **YARN 默认物理内存监控下则通常表现为诊断信息 `running beyond physical memory limits`（容器状态 `-104` / 进程退出码 `143` SIGTERM）**！
+在原版 Spark 里，大家习惯把一个 16 GB 容器配成 `executor.memory = 14g`、`memoryOverhead = 2g`（Spark 默认 `memoryOverhead` 仅为 `max(384 MB, 0.1 × executor.memory)`，在 K8s 非 JVM 模式下为 `0.4`）。如果直接拿这套配置跑 Auron，由于 Rust 算子全部吃的是 `memoryOverhead` 里的堆外空间，2 GB 的堆外空间根本施展不开，不仅会高频触发溢写，还极易因为未记账内存或分配器碎片导致容器被强杀——在 **Kubernetes / 严格 cgroup 环境下通常表现为 `OOMKilled`（Exit Code 137）**，而在 **YARN 默认物理内存监控下则通常表现为诊断信息 `running beyond physical memory limits`（容器状态 `-104` / 进程退出码 `143`，对应 Linux 终止信号 SIGTERM）**！
 
 ### 1. Auron 底层真实的内存划分公式
 
@@ -1581,7 +1583,7 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 | `spark.auron.hybrid.join.rows.threshold` | `100000000`（1 亿） | 触发 Hybrid Join 退化的构建端行数门槛 |
 | `spark.auron.hybrid.join.mem.threshold` | `134217728`（128 MB） | 触发 Hybrid Join 退化的哈希表内存门槛，小容器可下调至 `64 MB` |
 | `spark.auron.hybrid.join.group.mem.threshold` | `16777216`（16 MB） | Hybrid Join 每次加载处理的桶组目标内存上限 |
-| `spark.auron.forceShuffledHashJoin` | `false` | 强制将所有 SMJ 替换为 SHJ（仅用于基准对比压测，生产勿全局开启） |
+| `spark.auron.forceShuffledHashJoin` | `false` | 强制将所有 SMJ 替换为 SHJ（ShuffledHashJoin，Shuffle 哈希连接；仅用于基准对比压测，生产勿全局开启） |
 | `spark.auron.partialAggSkipping.enable` | `true` | 开启高基数 Partial 聚合智能跳过 |
 | `spark.auron.partialAggSkipping.ratio` | `0.9` | 唯一 Key 占比超过 90% 时跳过 Partial 聚合 |
 | `spark.auron.partialAggSkipping.minRows` | `batchSize × 5` | 采样判定跳过前的最少处理行数（默认 50000 行） |
@@ -1591,9 +1593,9 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 
 | 配置项 | 默认值 | 作用与生产调优建议 |
 | :--- | :--- | :--- |
-| `spark.auron.parquet.enable.pageFiltering` | `false` | 开启 Parquet 页级过滤（需文件带 Page Index），高选择性过滤查询收益明显 |
+| `spark.auron.parquet.enable.pageFiltering` | `false` | 开启 Parquet 页级过滤（需文件带 Page Index 页级最小/最大值索引），高选择性过滤查询收益明显 |
 | `spark.auron.parquet.enable.bloomFilter` | `false` | 开启 Parquet 内置布隆过滤器加速等值点查 |
-| `spark.auron.parquet.maxOverReadSize` | `16384`（16 KB） | 合并相邻小列块 I/O 时的最大允许过读字节数，对象存储（S3/OSS）可适当调大 |
+| `spark.auron.parquet.maxOverReadSize` | `16384`（16 KB） | 合并相邻小列块 I/O 时的最大允许过读字节数，云对象存储（如 AWS S3 / 阿里云 OSS）可适当调大 |
 | `spark.auron.numParallelScanFiles` | `1` | 单 Task 并发扫描文件数，海量小文件表可调至 `2 ～ 4` 重叠 I/O 延迟 |
 | `spark.auron.orc.batchSize` | 同 `batchSize` | ORC 原生读取单批行数。含超大 String/Binary 列的 ORC 表调小至 `1024` 防 32 位偏移溢出 |
 | `spark.auron.orc.timestamp.use.microsecond` | `false` | ORC 时间戳是否按微秒精度读取（默认毫秒） |
@@ -1708,7 +1710,7 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 - **`grouped_fused`**：Rust 侧通过 `Callback::Fused` 将 3 个相邻回退表达式打包成**唯一一次 JNI 回调**，JVM 侧动态生成 Java 字节码，在单次批循环内**直接读写 Arrow 向量**（免去行转换），并自动开启**公共子表达式消除（CSE）**，将回退开销压到极限。
 
 ### Q10：有没有“绝对不应该强上 Auron”的场景？
-**答**：有四类典型场景收益甚微甚至可能负优化：（1）总耗时不到 2 秒、数据量仅几 MB 的极短微批或元数据命令；（2）纯存储/网络带宽受限、几乎无过滤聚合的 `SELECT *` 搬运任务；（3）90% CPU 耗时卡在单个极重 Python UDF 或外部 HTTP/RPC 远程调用的业务逻辑；（4）需要压缩写出 ORC 文件的纯写任务（原生 ORC Writer 当前暂不支持压缩，默认已回退给 Spark 写出）。
+**答**：有四类典型场景收益甚微甚至可能负优化：（1）总耗时不到 2 秒、数据量仅几 MB 的极短微批或元数据命令；（2）纯存储/网络带宽受限、几乎无过滤聚合的 `SELECT *` 搬运任务；（3）90% CPU 耗时卡在单个极重 Python UDF 或外部 HTTP / RPC（远程过程调用）接口调用的业务逻辑；（4）需要压缩写出 ORC 文件的纯写任务（原生 ORC Writer 当前暂不支持压缩，默认已回退给 Spark 写出）。
 
 ---
 

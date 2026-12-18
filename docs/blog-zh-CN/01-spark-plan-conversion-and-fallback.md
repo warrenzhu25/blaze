@@ -2,7 +2,7 @@
 
 对于数仓研发和平台运维工程师而言，最理想的原生加速引擎应该像给汽车加装涡轮增压器：**方向盘、仪表盘和驾驶习惯完全不变，业务方一行 SQL 都不用改，但一脚油门下去，任务耗时直接砍半**。
 
-但在 Apache Spark 这样庞大复杂的分布式查询引擎里，做到“自动接管、不断链、不负优化、绝不算错、遇到不支持的还能稳稳兜底”，绝不是写一个遍历算子树的 `if-else` 那么简单。这一篇，我们深入剖析 Apache Auron 的计划转换编译器前端：看它如何借助 Spark 的 `ColumnarRule` 和 AQE 动态介入，如何用两阶段策略引擎防范“乒乓效应”和有序性破坏，如何把连续原生算子无缝融合成单次跨界调用，以及如何用杀手级的**原位 UDF 融合回调**攻克企业数仓最大的落地拦路虎。
+但在 Apache Spark 这样庞大复杂的分布式查询引擎里，做到“自动接管、不断链、不负优化、绝不算错、遇到不支持的还能稳稳兜底”，绝不是写一个遍历算子树的 `if-else` 那么简单。这一篇，我们深入剖析 Apache Auron 的计划转换编译器前端：看它如何借助 Spark 的 `ColumnarRule`（物理计划列式转换扩展规则接口）和 AQE 动态介入，如何用两阶段策略引擎防范“乒乓效应”和有序性破坏，如何把连续原生算子无缝融合成单次跨界调用，以及如何用杀手级的**原位 UDF 融合回调**攻克企业数仓最大的落地拦路虎。
 
 ---
 
@@ -23,9 +23,9 @@
 
 传统静态优化器最大的痛点是“瞎猜”：在任务真正跑起来之前，统计信息往往过期甚至缺失，优化器可能误判某张过滤后的表有 50 GB 而选择了昂贵的 `SortMergeJoin`，结果实际过滤完只有 5 MB！
 
-**AQE** 改变了游戏规则：它以 Shuffle 为界把一棵大计划树切成多个独立的 **QueryStage**。每跑完一个上游 Stage，Driver 就能拿到每个分区的**真实字节数和行数**，然后把剩余未执行的物理计划树**重新送进优化器和 `ColumnarRule` 跑一遍**——动态合并碎片小分区、把 `SortMergeJoin` 临时切换成 `BroadcastHashJoin`，或者自动拆分数据倾斜分区。
+**AQE** 改变了游戏规则：它以 Shuffle 为界把一棵大计划树切成多个独立的 **QueryStage（独立查询阶段）**。每跑完一个上游 Stage，Driver 就能拿到每个分区的**真实字节数和行数**，然后把剩余未执行的物理计划树**重新送进优化器和 `ColumnarRule` 跑一遍**——动态合并碎片小分区、把 `SortMergeJoin` 临时切换成 `BroadcastHashJoin`，或者自动拆分数据倾斜分区。
 
-这也解释了为什么 Auron 在注册扩展时，会主动覆盖用户的 AQE 配置，将 `spark.sql.adaptive.enabled` 和 `spark.sql.adaptive.forceApply` 均强制设为 `true`（`forceApply=true` 表示即使计划中没有 Shuffle Exchange 或子查询也强制套用 AQE 包装器）：让每一个 QueryStage 都能基于运行时最真实的计划形态重新执行 Auron 的转换决策。同时，Auron 原生 Shuffle 在 Map 端提交标准的 Spark `MapStatus` 与 `MapOutputStatistics`（见第 03 篇），因此 AQE 的小分区自动合并（Coalesce）、倾斜 Join 拆分（Skew Join）以及 `SMJ → BHJ` 动态切换都能无缝生效；重规划时，已物化的上游 `QueryStageExec`（无论是原生还是 JVM）会被当作稳定边界直接复用其输出结果。
+这也解释了为什么 Auron 在注册扩展时，会主动覆盖用户的 AQE 配置，将 `spark.sql.adaptive.enabled` 和 `spark.sql.adaptive.forceApply` 均强制设为 `true`（`forceApply=true` 表示即使计划中没有 Shuffle Exchange 或子查询也强制套用 AQE 包装器）：让每一个 QueryStage 都能基于运行时最真实的计划形态重新执行 Auron 的转换决策。同时，Auron 原生 Shuffle 在 Map 端提交标准的 Spark `MapStatus`（各分区输出位置元数据）与 `MapOutputStatistics`（分区大小统计，见第 03 篇），因此 AQE 的小分区自动合并（Coalesce）、倾斜 Join 拆分（Skew Join）以及 `SMJ → BHJ` 动态切换都能无缝生效；重规划时，已物化的上游 `QueryStageExec`（无论是原生还是 JVM）会被当作稳定边界直接复用其输出结果。
 
 ### 3. 什么是“回退（Fallback）”与“乒乓效应（Ping-Pong）”？
 
@@ -42,7 +42,7 @@ Spark 历经十余年演进，积累了上百种内置算子、数百个内置�
 
 在深入计划改写原理之前，先看一眼把 Auron 挂进 Spark 集群只需准备哪四件事（更完整的生产调优模板见第 06 篇）：
 
-1. **版本对齐的 Fat JAR**：Apache Auron 通过 `spark-extension-shims-spark` 支持 **Spark 3.0～3.5 及 4.0～4.2**，编译或下载对应 Spark 次版本的胖包（内置 `libauron.so` 动态库）放进 `$SPARK_HOME/jars/`；
+1. **版本对齐的 Fat JAR（包含所有依赖的胖 JAR 包）**：Apache Auron 通过 `spark-extension-shims-spark`（Shims 为版本兼容垫片层，用于隔离不同 Spark 版本的 API 差异）支持 **Spark 3.0～3.5 及 4.0～4.2**，编译或下载对应 Spark 次版本的胖包（内置 `libauron.so` 动态库）放进 `$SPARK_HOME/jars/`；
 2. **注册计划扩展**：`spark.sql.extensions=org.apache.spark.sql.auron.AuronSparkSessionExtension`；
 3. **注册原生 Shuffle**：`spark.shuffle.manager=org.apache.spark.sql.execution.auron.shuffle.AuronShuffleManager`（若用 Celeborn/Uniffle，换为对应的 RSS ShuffleManager）；
 4. **划拨堆外内存**：关闭 `spark.memory.offHeap.enabled=false`，并为 `spark.executor.memoryOverhead` 预留足够堆外空间（入门建议至少 `4096m` 与 `spark.executor.memory=4g` 对半配置）。
@@ -141,11 +141,11 @@ Spark Catalyst 的 `SparkPlan` 允许在不修改原始类源码的前提下，�
 整个“融合”过程甚至不需要专门写一个复杂的 Fusion Pass，而是自然而然发生的：
 
 - **Native 接 Native（整段子树零开销拼接）**：当 `NativeHashAggregate.doExecuteNative()` 运行时，它调用子节点的 `child.executeNative()`，拿到一个 `NativeRDD`。它**并不触发子节点去跑 Rust**，而是把子节点 `NativeRDD` 里携带的 Protobuf `PhysicalPlanNode`（`ParquetScan -> Filter`）直接设为自己 `AggExecNode` 的 `input` 字段，再返回一个新的 `NativeRDD`。无论中间串了 5 个还是 15 个原生算子，最终整段原生高速路只会触发**唯一一次 `callNative()` JNI 调用**，中间数据全程以 Arrow `RecordBatch` 形态留在 Rust 内存里高速流转，完全不经过 JVM。
-- **Native 接 JVM（自动出口适配器，注意此处存在列转行拷贝）**：由于 Auron 原生算子统一对外呈现 `supportsColumnar = false`（避免触发 Spark 自带的 `ColumnarToRowExec` / `RowToColumnarExec` 干扰），当最顶层的原生算子被一个普通 JVM Spark 算子消费时，JVM 算子会直接调用标准 `doExecute()`。`NativeSupports` 将 `doExecute()` 转发给 `doExecuteNative()`——因为 `NativeRDD` 本身继承自 `RDD[InternalRow]`。当 Executor 迭代 `NativeRDD.compute()` 时，它通过 Arrow FFI 零拷贝拿到 `VectorSchemaRoot` 后，再经 `UnsafeProjection` **拷贝并转换**为 `Iterator[InternalRow]`（`UnsafeRow`）交给上层 JVM 算子。至于广播边界（`BroadcastExchange`），当广播端为原生 `NativeBroadcastExchange` 而消费端回退到 JVM 时，通过解码广播的 IPC 批次转行喂给 JVM；反之亦可通过 `ConvertToNative` 接入原生消费端。
+- **Native 接 JVM（自动出口适配器，注意此处存在列转行拷贝）**：由于 Auron 原生算子统一对外呈现 `supportsColumnar = false`（避免触发 Spark 自带的 `ColumnarToRowExec` / `RowToColumnarExec` 干扰），当最顶层的原生算子被一个普通 JVM Spark 算子消费时，JVM 算子会直接调用标准 `doExecute()`。`NativeSupports` 将 `doExecute()` 转发给 `doExecuteNative()`——因为 `NativeRDD` 本身继承自 `RDD[InternalRow]`。当 Executor 迭代 `NativeRDD.compute()` 时，它通过 Arrow FFI 零拷贝拿到 `VectorSchemaRoot`（Arrow Java 中承载单批多列向量的根容器）后，再经 `UnsafeProjection` **拷贝并转换**为 `Iterator[InternalRow]`（`UnsafeRow`）交给上层 JVM 算子。至于广播边界（`BroadcastExchange`），当广播端为原生 `NativeBroadcastExchange` 而消费端回退到 JVM 时，通过解码广播的 IPC 批次转行喂给 JVM；反之亦可通过 `ConvertToNative` 接入原生消费端。
 
 ### 2. JVM 接 Native 的入口桥梁：`ConvertToNativeBase` 与 Row-to-Arrow Codegen
 
-反过来，如果底层数据源是一个只能由 JVM 读取的算子（比如自定义 JDBC 数据源或回退的 JVM 算子），而上层紧跟着 `NativeSort` 或 `NativeAgg`，`AuronConverters` 会在边界自动插入一个 **`ConvertToNative`** 节点（`ConvertToNativeBase`）。
+反过来，如果底层数据源是一个只能由 JVM 读取的算子（比如自定义 JDBC 关系型数据库连接数据源或回退的 JVM 算子），而上层紧跟着 `NativeSort` 或 `NativeAgg`，`AuronConverters` 会在边界自动插入一个 **`ConvertToNative`** 节点（`ConvertToNativeBase`）。
 
 它的工作原理堪称“借道资源表”的教科书范例：
 
@@ -189,17 +189,17 @@ Apache Auron 同样将回退粒度从“算子级”精细缩小到“表达式�
 
 - **多表达式单次融合**：Rust 侧的 `SparkUDFWrapperExpr` 通过 `Callback::Fused { members, use_subexpression_elimination }` 将相邻的多个可融合回退表达式打包成**唯一一次 JNI 回调**；
 - **直接读写 Arrow 向量代码生成**：JVM 侧动态生成 Java 代码，在单次批循环里直接读写输入/输出 Arrow 列向量，省掉中间行对象装配；
-- **公共子表达式消除（CSE）**：如果多个回退表达式共用同一个子表达式，`use_subexpression_elimination` 会自动共享中间计算结果，避免重复计算；
+- **公共子表达式消除（CSE，Common Subexpression Elimination）**：如果多个回退表达式共用同一个子表达式，`use_subexpression_elimination` 会自动共享中间计算结果，避免重复计算；
 - **线程上下文保障**：原位回调直接在 Rust Tokio 工作线程上经 JNI 执行，依赖第 02 篇介绍的 `on_thread_start` 提前透传好的 Spark `TaskContext` 与 `ContextClassLoader`，确保 Hive UDF 加载业务依赖类或读取分布式缓存文件时不报 `ClassNotFoundException`。
 
 ### 3. 保守而精准的语义白名单机制
 
 除了 UDF，Auron 对内置表达式与数据源的转换同样严格把关。几个生产中非常典型的语义护栏值得牢记：
 
-- **默认保守回退的 Decimal 算术运算**：`spark.auron.decimal.arithOp.enabled` 默认为 `false`，因为 Spark 在 Decimal 精度/小数位推导（`spark.sql.decimalOperations.allowPrecisionLoss`）、溢出返 `NULL` 还是按 ANSI 模式抛异常、以及舍入规则上存在极其微妙的边界差异。
-- **默认保守回退的日期时间函数**：`spark.auron.enableNativeDateTimeFunctions` 和 `spark.auron.datetime.extract.enabled` 默认为 `false`，因为不同 Spark 版本在时区夏令时切换、以及历史日历转换（Proleptic Gregorian 历与旧版 Julian 历的 rebasing）上容易产生细微偏差。Auron 宁可默认回退，把选择权留给经过核验的用户按需开启。
-- **JSON 解析出错兜底**：Auron 内置了基于 Rust `sonic-rs` 的极速原生 `get_json_object`（比 Spark JVM 快数倍），但部分脏数据 JSON 格式极其诡异（如非标准转义或畸形引号）。因此默认开启了 `spark.auron.parseJsonError.fallback=true`：原生解析报错时自动回退到 Spark `UDFJson` 兜底，既拿到了 99.9% 正常数据的极速收益，又不怕 0.1% 脏数据把任务跑挂。
-- **大小写转换的 Unicode 版本提示**：`spark.auron.enable.caseconvert.functions` 默认为 `true`（加速 `UPPER`/`LOWER`），但配置说明中明确提醒：由于 Rust 与特定 JDK 内置的 Unicode 标准版本可能存在极少数冷僻字符差异，对跨语种字符有极致一致性要求的作业可单独将其置为 `false`。
+- **默认保守回退的 Decimal 算术运算**：`spark.auron.decimal.arithOp.enabled` 默认为 `false`，因为 Spark 在 Decimal 精度/小数位推导（`spark.sql.decimalOperations.allowPrecisionLoss`）、溢出返 `NULL` 还是按 ANSI 模式（遵循标准 SQL 规范，溢出时直接抛异常）抛异常、以及舍入规则上存在极其微妙的边界差异。
+- **默认保守回退的日期时间函数**：`spark.auron.enableNativeDateTimeFunctions` 和 `spark.auron.datetime.extract.enabled` 默认为 `false`，因为不同 Spark 版本在时区夏令时切换、以及历史日历转换（Proleptic Gregorian 现代公历外推历与旧版 Julian 儒略历的 rebasing 换算）上容易产生细微偏差。Auron 宁可默认回退，把选择权留给经过核验的用户按需开启。
+- **JSON 解析出错兜底**：Auron 内置了基于 SIMD 加速的 Rust JSON 解析库 `sonic-rs` 实现的极速原生 `get_json_object`（比 Spark JVM 快数倍），但部分脏数据 JSON 格式极其诡异（如非标准转义或畸形引号）。因此默认开启了 `spark.auron.parseJsonError.fallback=true`：原生解析报错时自动回退到 Spark `UDFJson` 兜底，既拿到了 99.9% 正常数据的极速收益，又不怕 0.1% 脏数据把任务跑挂。
+- **大小写转换的 Unicode 版本提示**：`spark.auron.enable.caseconvert.functions` 默认为 `true`（加速 `UPPER`/`LOWER`），但配置说明中明确提醒：由于 Rust 与特定 JDK（Java 开发工具包）内置的 Unicode 字符编码标准版本可能存在极少数冷僻字符差异，对跨语种字符有极致一致性要求的作业可单独将其置为 `false`。
 
 ---
 
@@ -211,7 +211,7 @@ Apache Auron 同样将回退粒度从“算子级”精细缩小到“表达式�
 
 Auron 的做法非常克制：核心模块只定义一个极简接口 **`AuronConvertProvider`**，并通过标准 Java **`ServiceLoader`** 动态扫描加载位于 `thirdparty/auron-iceberg`、`thirdparty/auron-hudi` 和 `thirdparty/auron-paimon` 的扩展包。
 
-当 `AuronColumnarOverrides` 执行第 1 步 `prepareExtensionPlans()` 时，各表格式插件会自动识别自己的扫描算子并将其转换为 Auron 原生 Parquet/ORC 扫描。同时，安全护栏依然在线——例如对于 **Iceberg 表**，如果表属性中配置了 `schema.name-mapping.default`（常用于给早期没有 Parquet Field ID 的导入文件做列名与历史别名映射），Auron 会主动保守回退给 Iceberg 原生 Reader，确保列身份与历史别名 100% 准确，并将该原因清晰记录在 `auron.never.convert.reason` 中。
+当 `AuronColumnarOverrides` 执行第 1 步 `prepareExtensionPlans()` 时，各表格式插件会自动识别自己的扫描算子并将其转换为 Auron 原生 Parquet/ORC 扫描。同时，安全护栏依然在线——例如对于 **Iceberg 表**，如果表属性中配置了 `schema.name-mapping.default`（常用于给早期没有 Parquet Field ID 即列元数据唯一编号的导入文件做列名与历史别名映射），Auron 会主动保守回退给 Iceberg 原生 Reader，确保列身份与历史别名 100% 准确，并将该原因清晰记录在 `auron.never.convert.reason` 中。
 
 ### 2. 看得见的加速率：Spark UI 专属 **Auron** 诊断标签页
 

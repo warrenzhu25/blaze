@@ -41,21 +41,21 @@
 
 光省下内存带宽还不够，算力本身的差距同样惊人。现代服务器 CPU 普遍支持 **SIMD（Single Instruction, Multiple Data，单指令多数据流）** 硬件扩展，例如 Intel/AMD 的 AVX2（256 位宽寄存器，单条指令同时计算 4 个 64 位整数或 8 个 32 位整数）和 AVX-512（512 位宽，单条指令处理 8 个 64 位数值），以及 ARM 服务器的 NEON/SVE。
 
-原生 Spark 虽然通过 **全阶段代码生成（Whole-Stage Codegen）** 把 `Filter -> Project -> HashAggregate` 拼成一段紧凑的 Java 字节码交由 JIT 编译执行，消除了传统火山模型（Volcano Model）的虚函数调用，但它依然是**逐行（Row-at-a-Time）处理的编译执行模型**，而不是按批（Batch-at-a-Time）的列式向量化执行：
+原生 Spark 虽然通过 **全阶段代码生成（Whole-Stage Codegen，简称 WSCG）** 把 `Filter -> Project -> HashAggregate` 拼成一段紧凑的 Java 字节码交由 JIT（Just-In-Time，即时编译器）编译执行，消除了传统火山模型（Volcano Model，每次迭代仅拉取一行的拉模型）的虚函数调用，但它依然是**逐行（Row-at-a-Time）处理的编译执行模型**，而不是按批（Batch-at-a-Time）的列式向量化执行：
 
 1. 循环体里混杂着大量的空值判断（`if (isNull)`）、行偏移解析、哈希表探测和跨列读取，存在大量不可预测的条件分支。一旦 CPU 分支预测失败（Branch Misprediction），一次流水线冲刷就会损失 15～20 个时钟周期。
 2. JVM 的 C2 即时编译器（JIT）面对带有复杂边界检查和 `Unsafe` 指针偏移的行式循环，很难将其自动向量化为 AVX2/AVX-512 指令。
 
-反观基于 Rust + Apache Arrow 的原生向量化引擎：它以**批（`RecordBatch`，Auron 默认 10000 行）**为单位在紧凑的列数组上运行紧凑内核循环。空值判断被拆成独立的位图掩码（Null Bitmap）按位运算，数据数组本身是连续无空洞的原始数值切片。对定长数值计算内核（过滤、算术、聚合累加），LLVM 自动向量化与显式 SIMD 内核可以带来接近 SIMD 宽度量级的吞吐提升；而对哈希探查、变长字符串处理等不易自动向量化的算子，核心收益则主要来自更高的 CPU 缓存局部性、更少的分支预测失败以及零 GC 分配开销。
+反观基于 Rust + Apache Arrow 的原生向量化引擎：它以**批（`RecordBatch`，Auron 默认 10000 行）**为单位在紧凑的列数组上运行紧凑内核循环。空值判断被拆成独立的位图掩码（Null Bitmap）按位运算，数据数组本身是连续无空洞的原始数值切片。对定长数值计算内核（过滤、算术、聚合累加），LLVM（主流底层编译器后端框架）自动向量化与显式 SIMD 内核可以带来接近 SIMD 宽度量级的吞吐提升；而对哈希探查、变长字符串处理等不易自动向量化的算子，核心收益则主要来自更高的 CPU 缓存局部性、更少的分支预测失败以及零 GC 分配开销。
 
 ### 3. JVM 垃圾回收（GC）与双倍内存税
 
 在 TB 级离线数仓作业中，JVM 的内存模型还会带来两笔沉重的“隐形税”：
 
 - **对象膨胀税**：虽然 `UnsafeRow` 尽量避免创建对象，但一旦涉及字符串处理（`UTF8String` 转 Java `String`）、正则表达式、JSON 解析、复杂集合（`Array`/`Map`）或自定义 Hive UDF，JVM 堆内瞬间就会涌现数以亿计的短生命周期对象。在 64 位 JVM 中，哪怕一个只有 10 字节的字符串，加上对象头（12～16 字节）、引用指针和对齐填充，实际占用内存往往高达 48～64 字节，膨胀 4～6 倍。
-- **GC 停顿与长尾毛刺**：当 Executor 堆内存配到 16 GB 甚至 32 GB 时，一旦并发运行多个重聚合或大 Shuffle 任务，G1GC 很容易触发长时间的 Mixed GC 甚至 Full GC（Stop-The-World），导致某个 Task 卡住几十秒，拖慢整个 Stage 的完成时间（长尾效应），甚至引发心跳超时被 Driver 误判为 Executor 失联。
+- **GC 停顿与长尾毛刺**：当 Executor 堆内存配到 16 GB 甚至 32 GB 时，一旦并发运行多个重聚合或大 Shuffle 任务，G1GC（JVM 的 Garbage-First 垃圾回收器）很容易触发长时间的 Mixed GC 甚至 Full GC（Stop-The-World，全局暂停所有业务线程），导致某个 Task 卡住几十秒，拖慢整个 Stage（Spark 调度阶段）的完成时间（长尾效应），甚至引发心跳超时被 Driver（Spark 调度总控进程）误判为 Executor 失联。
 
-而 Rust 编译出的原生机器码完全没有运行时 GC：每一块 Arrow 缓冲区、哈希表槽位、排序暂存区都通过确定的所有权（Ownership）和作用域生命周期（RAII）在逻辑上确定性释放，彻底消除了 GC 停顿毛刺。需要注意的是，逻辑释放并不等于操作系统物理常驻内存（RSS）立即同步回落——底层分配器（如 jemalloc/mimalloc）通常会缓存已释放的内存页以加速后续复用，这也正是第 04 篇 Auron 专门引入 `procfs` 物理 VMRSS 水位监控的核心原因。
+而 Rust 编译出的原生机器码完全没有运行时 GC：每一块 Arrow 缓冲区、哈希表槽位、排序暂存区都通过确定的所有权（Ownership）和作用域生命周期（RAII）在逻辑上确定性释放，彻底消除了 GC 停顿毛刺。需要注意的是，逻辑释放并不等于操作系统物理常驻内存（VMRSS，常简称为 RSS）立即同步回落——底层高性能原生内存分配器（如 jemalloc / mimalloc）通常会缓存已释放的内存页以加速后续复用，这也正是第 04 篇 Auron 专门引入 `procfs` 物理 VMRSS 水位监控的核心原因。
 
 ### 4. 为什么不干脆抛弃 Spark，换一个纯 Rust/C++ 新引擎？
 
@@ -63,9 +63,9 @@
 
 答案非常现实——**存量生态的迁移引力是天文数字**。一家中大型企业的数据平台往往沉淀了：
 
-- 数十万条经过多年业务打磨的 Spark SQL / PySpark ETL 任务；
-- 成千上万个用 Java/Scala 编写的历史 Hive UDF、UDAF、UDTF（内含风控规则、业务解密、私有埋点解析）；
-- 深度定制的 YARN / Kubernetes 资源调度队列、血缘治理、权限鉴权（Ranger/Sentry）、以及与 Iceberg / Hudi / Paimon / Hive Metastore 的集成链路。
+- 数十万条经过多年业务打磨的 Spark SQL / PySpark（Spark Python 接口）ETL（数据抽取、转换与加载）任务；
+- 成千上万个用 Java/Scala 编写的历史 Hive UDF、UDAF（用户自定义聚合函数）、UDTF（用户自定义表生成函数，内含风控规则、业务解密、私有埋点解析）；
+- 深度定制的 YARN / Kubernetes 资源调度队列、血缘治理、权限鉴权（如 Apache Ranger / Sentry），以及与开源湖仓表格式 Iceberg / Hudi / Paimon 和 Hive Metastore（Hive 元数据服务）的集成链路。
 
 让全公司几百个业务团队重写 SQL 和 UDF 是绝对不可能完成的任务。于是，行业不约而同走向了一条最务实的演进路线——**外挂式原生加速（Plugin-based Native Acceleration）**：
 
@@ -77,14 +77,14 @@
 
 ### 1. 出身决定基因：从快手 Blaze 到 Apache Auron
 
-Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是快手在超大规模生产集群中长期打磨并开源的 **Blaze** 项目（2025 年捐赠进入 Apache 软件基金会孵化器并更名为 **Apache Auron**）。在每天处理数十 PB 数据、几十万个核心离线与实时作业的真实集群里，工程师面对的绝不是干干净净的 TPC-H 基准 SQL，而是最严苛的生产现实：
+Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是快手在超大规模生产集群中长期打磨并开源的 **Blaze** 项目（2025 年捐赠进入 Apache 软件基金会孵化器并更名为 **Apache Auron**）。在每天处理数十 PB 数据、几十万个核心离线与实时作业的真实集群里，工程师面对的绝不是干干净净的 TPC-H（国际标准决策支持型 SQL 基准测试）SQL，而是最严苛的生产现实：
 
 - 动辄上百列的超级宽表 Join，且统计信息经常失真（优化器以为小表只有 10 MB，运行时实际数据量却暴涨到数百 MB）；
 - 超过一半的核心 ETL 脚本里夹杂着历史遗留的 Java / Hive UDF；
 - 计算节点普遍走向云原生与存算分离，全面依赖 **Apache Celeborn** 或 **Apache Uniffle** 等远程 Shuffle 服务（RSS）；
-- 容器内存配额卡得很严，一旦堆外内存失控就会被 Kubernetes cgroup OOM Killer（Exit 137）或 YARN NodeManager（`-104` / `143`）强制终止。
+- 容器内存配额卡得很严，一旦堆外内存失控就会被 Kubernetes cgroup（Linux 控制组，负责容器资源隔离与配额限制）OOM Killer（内核内存超限强杀机制，Exit 137）或 YARN NodeManager（YARN 节点管理守护进程，`-104` / `143`）强制终止。
 
-正是这种出身塑造了 Apache Auron 极具辨识度的工程基因：**不追求学术洁癖，一切架构决策服务于生产一线的四个硬指标——稳（防 OOM、降低进程崩溃风险）、快（吃透向量化与 RSS）、省（压低集群核时与内存成本）、全（不因 UDF 断链、兼顾 ORC/Parquet 与多引擎）**。
+正是这种出身塑造了 Apache Auron 极具辨识度的工程基因：**不追求学术洁癖，一切架构决策服务于生产一线的四个硬指标——稳（防 OOM、降低进程崩溃风险）、快（吃透向量化与 RSS）、省（压低集群核时与内存成本）、全（不因 UDF 断链、兼顾 ORC / Parquet 主流列式文件格式与多引擎）**。
 
 ### 2. 四大主流原生加速路线深度横向对比
 
@@ -94,12 +94,12 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
 
 | 对比维度 | Apache Auron（原 Blaze） | Apache DataFusion Comet | Apache Gluten（Velox） |
 | :--- | :--- | :--- | :--- |
-| **底层内核** | Rust（定制 DataFusion `v55.2.0-auron` + 大量自研算子） | Rust（紧跟上游 DataFusion + `datafusion-spark`） | C++（Meta Velox 或 ClickHouse） |
+| **底层内核** | Rust（定制 DataFusion `v55.2.0-auron` + 大量自研算子） | Rust（紧跟上游 DataFusion + `datafusion-spark`） | C++（Meta 开源向量化库 Velox 或列式数据库引擎 ClickHouse） |
 | **核心哲学** | 超大规模生产实用主义，专治 OOM / UDF / RSS 痛点 | 上游优先（Upstream-First），紧贴社区标准反哺 | 多后端抽象，复用大厂 C++ 向量化底座 |
-| **内存安全与稳定性** | 高（Rust 内存安全 + `catch_unwind` 拦截 panic，**显著降低**但不能完全消除进程崩溃风险） | 高（纯 Rust，内存安全） | 较低（C++ 工具链重，越界易导致 Executor Core Dump） |
+| **内存安全与稳定性** | 高（Rust 内存安全 + `catch_unwind` 拦截 panic，**显著降低**但不能完全消除进程崩溃风险） | 高（纯 Rust，内存安全） | 较低（C++ 工具链重，越界易导致 Executor Core Dump 崩溃转储） |
 | **多引擎方向** | 多前端对一内核：Spark（主力）+ Flink 扩展 | 专注 Apache Spark | 主线为 Spark（近期也在孵化实验性 Flink/velox4j 路径） |
 
-> 注：**LakeSail（Sail）** 走了另一条路线：同样基于 Rust + DataFusion，但彻底去除 JVM 与 JNI 边界，用纯 Rust 重写分布式执行引擎并兼容 Spark Connect 协议，因此无法直接复用 JVM 进程内的历史 Java/Hive UDF。
+> 注：**LakeSail（Sail）** 走了另一条路线：同样基于 Rust + DataFusion，但彻底去除 JVM 与 JNI 边界，用纯 Rust 重写分布式执行引擎并兼容 Spark Connect（Spark 客户端-服务端解耦远程协议），因此无法直接复用 JVM 进程内的历史 Java/Hive UDF。
 
 #### 表 2：生产核心能力对比（UDF、内存溢写、RSS 与文件格式）
 
@@ -112,8 +112,8 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
 
 这张对比揭示了三个清晰的行业分水岭：
 
-1. **为什么不用 C++（Gluten/Velox）？** Velox 的单机算力很强，但 C++ 编译依赖重，线上遇到空指针解引用或内存越界会导致整个 Executor 直接发生段错误（SIGSEGV）崩溃。Auron 选择 Rust，靠编译期借用检查消灭绝大多数内存安全缺陷，再辅以 JNI 边界的 `catch_unwind` 防火墙拦截可展开的 Rust Panic（注：`catch_unwind` 无法拦截 `panic=abort`、栈溢出、JNI/Arrow FFI 等 `unsafe` 边界或 LZ4/Zstd 等 C 依赖库中的段错误，也无法拦截分配器 OOM abort，但已将进程级崩溃概率大幅压低）。
-2. **为什么不直接照搬上游 DataFusion（Comet 路线）？** Comet 坚持上游优先非常优雅，升级维护负担轻。但上游 DataFusion 最初是按单机 OLAP 引擎设计的，面对超大规模 Spark 集群里常见的“广播表统计估算偏小暴涨”、“几百列宽表高基数 Partial 聚合”、“大量历史 Hive UDF”和“闲置 JVM 堆内内存借用”等问题，很难要求上游社区为了 Spark 的历史包袱大改架构。Auron 选择了一条更硬核的路：**保留 DataFusion 的 `ExecutionPlan` Trait 与 Arrow 底座，但果断通过定制分支和 `datafusion-ext-plans` 重写核心重算子**。
+1. **为什么不用 C++（Gluten/Velox）？** Velox 的单机算力很强，但 C++ 编译依赖重，线上遇到空指针解引用或内存越界会导致整个 Executor 直接发生段错误（SIGSEGV）崩溃。Auron 选择 Rust，靠编译期借用检查消灭绝大多数内存安全缺陷，再辅以 JNI 边界的 `catch_unwind` 防火墙拦截可展开的 Rust Panic（注：`catch_unwind` 无法拦截 `panic=abort`、栈溢出、JNI/Arrow FFI 等 `unsafe` 边界或 LZ4/Zstd 等高速无损压缩 C 依赖库中的段错误，也无法拦截分配器 OOM abort，但已将进程级崩溃概率大幅压低）。
+2. **为什么不直接照搬上游 DataFusion（Comet 路线）？** Comet 坚持上游优先非常优雅，升级维护负担轻。但上游 DataFusion 最初是按单机 OLAP 引擎设计的，面对超大规模 Spark 集群里常见的“广播表统计估算偏小暴涨”、“几百列宽表高基数 Partial 聚合”、“大量历史 Hive UDF”和“闲置 JVM 堆内内存借用”等问题，很难要求上游社区为了 Spark 的历史包袱大改架构。Auron 选择了一条更硬核的路：**保留 DataFusion 的 `ExecutionPlan` Trait（Rust 接口特征）与 Arrow 底座，但果断通过定制分支和 `datafusion-ext-plans` 重写核心重算子**。
 3. **为什么不直接彻底去 JVM（LakeSail 路线）？** 彻底抛弃 JVM 虽然消除了 JNI 边界，但也同时割断了与存量 Spark 调度器、YARN/K8s 插件、以及海量历史 Java/Hive UDF 的无缝兼容性。对于已经重度投入 Spark 生态的企业来说，Auron 这种“不改一行 SQL、不换调度器、随时可灰度回退”的外挂模式，落地阻力小了两个数量级。
 
 ---
@@ -164,10 +164,10 @@ Apache Auron（Incubating）并非实验室里的纸面原型，它的前身是�
   +----------------------------------------------------------------+
 ```
 
-仔细看这 8 个 Rust Crate 和外围 Java 模块的分工，你会发现 Auron 的边界切得极其干净：
+仔细看这 8 个 Rust Crate（Rust 编译包单元）和外围 Java 模块的分工，你会发现 Auron 的边界切得极其干净：
 
-- **Java/Scala 侧只管“翻译、调度与协同”**：拦截 `SparkPlan`（或 Flink `ExecNodeGraph`）、做成本剪枝与回退决策、把计划序列化成 Protobuf、并在 Rust 需要时提供 JVM 堆内溢写池、Hadoop 文件流或 RSS 客户端推送通道。
-- **Rust 侧只管“极致算力与确定性内存”**：反序列化计划树、在独立的 Tokio 异步运行时里跑 SIMD 向量化算子、通过双水位内存管理器严控容器 RSS、把结果按批通过 Arrow FFI 零拷贝递回 JVM（或在 Shuffle 阶段直接落盘/推向 RSS）。
+- **Java/Scala 侧只管“翻译、调度与协同”**：拦截 `SparkPlan`（或 Flink `ExecNodeGraph`）、做成本剪枝与回退决策、把计划序列化成 Protobuf（Protocol Buffers，Google 开源的高效二进制序列化协议），并在 Rust 需要时提供 JVM 堆内溢写池、Hadoop 文件流或 RSS 客户端推送通道。
+- **Rust 侧只管“极致算力与确定性内存”**：反序列化计划树、在独立的 Tokio 异步运行时里跑 SIMD 向量化算子、通过双水位内存管理器严控容器 RSS、把结果按批通过 Arrow C Data Interface（Arrow 官方跨语言 C 级零拷贝数据接口，即 Arrow FFI）递回 JVM（或在 Shuffle 阶段直接落盘/推向 RSS）。
 
 ### 2. 贯穿全局的三大架构权衡
 
@@ -184,7 +184,7 @@ Apache Gluten 选择了开源跨引擎计划标准 **Substrait** 作为 JVM 与 
 
 在 Rust 侧初始化 DataFusion `SessionContext` 时，Auron 显式传入了 `DiskManagerMode::Disabled`，直接关掉了 DataFusion 自带的落盘管理器。
 
-为什么放着现成的不用？因为 DataFusion 默认的 `MemoryPool` 和 `DiskManager` 是在**单机纯 Rust 视角**下设计的，它既看不见同进程里 JVM 占用的 DirectByteBuffer 和操作系统真实 RSS，也无法利用 JVM 堆内大片闲置的执行内存。Auron 选择自研 `auron-memmgr`，把逻辑内存、JVM Direct 内存、进程物理 RSS 以及 Spark `TaskMemoryManager` 拧成一股绳，才成就了独创的“堆外 → JVM 堆内 → 本地磁盘”两级联动溢写（我们将在第 04 篇彻底拆解）。
+为什么放着现成的不用？因为 DataFusion 默认的 `MemoryPool` 和 `DiskManager` 是在**单机纯 Rust 视角**下设计的，它既看不见同进程里 JVM 占用的 DirectByteBuffer（Java NIO 直接堆外字节缓冲区）和操作系统真实 RSS，也无法利用 JVM 堆内大片闲置的执行内存。Auron 选择自研 `auron-memmgr`，把逻辑内存、JVM Direct 内存、进程物理 RSS 以及 Spark `TaskMemoryManager` 拧成一股绳，才成就了独创的“堆外 → JVM 堆内 → 本地磁盘”两级联动溢写（我们将在第 04 篇彻底拆解）。
 
 #### 权衡 3：宁可保守回退、绝不算错结果，且全程可观测
 
@@ -214,7 +214,7 @@ GROUP BY u.city;
    - Java 通过 `AuronCallNativeWrapper` 发起唯一一次 `JniBridge.callNative(...)`。Rust 侧若是进程首次调用，则通过 `OnceCell` 完成日志、`JavaClasses` 反射缓存、全局 `MemManager` 与 `SessionContext` 初始化；随后用 `PhysicalPlanner` 把 Protobuf 还原成 DataFusion `ExecutionPlan` 树，并拉起该 Task 专属的 Tokio 异步运行时（同时通过 `on_thread_start` 把 Spark 的 `TaskContext` 和 `ClassLoader` 透传给 Tokio 线程）。
 3. **阶段三：原生流式计算与原生 Shuffle（第 03 篇核心）**
    - Tokio 后台线程通过 JNI 回调 JVM 侧的 Hadoop `FileSystem` 输入流（`FSDataInputWrapper`）按需读取 Parquet 列块字节范围，在 Rust 堆外内存中直接解码为 Arrow `RecordBatch`（默认 10000 行），经 SIMD 向量化过滤后送入 `ShuffleWriterExec`（本地模式）或 `RssShuffleWriterExec`（Celeborn/Uniffle 模式）。
-   - Rust 使用与 Spark 完全逐比特一致的 **`pmod(Murmur3Hash(user_id, seed=42), num_partitions)`** 计算目标分区号（确保分桶表、AQE 与混排 JVM 算子语义一致），将同分区数据紧凑重排并用 LZ4/Zstd 压缩为 Arrow IPC 帧。如果开启了 Celeborn，一旦缓冲区触及水位，直接推送给远端 Shuffle Worker 且跳过二次压缩，本地盘 0 字节写入。
+   - Rust 使用与 Spark 完全逐比特一致的 **`pmod(Murmur3Hash(user_id, seed=42), num_partitions)`**（Murmur3 为高速非加密哈希算法）计算目标分区号（确保分桶表、AQE 与混排 JVM 算子语义一致），将同分区数据紧凑重排并用 LZ4/Zstd 压缩为 Arrow IPC 帧。如果开启了 Celeborn，一旦缓冲区触及水位，直接推送给远端 Shuffle Worker 且跳过二次压缩，本地盘 0 字节写入。
 4. **阶段四：Reduce 端大表 Join、聚合与两级溢写（第 04 篇核心）**
    - 下游 Reduce Task 通过 `IpcReaderExec` 流式读取并解压压缩 IPC 帧，直接构造 Arrow `RecordBatch`（全程避免额外的行列转换与 JVM 对象化），喂给定制的 `SortMergeJoinExec`（或自动退化为分桶 Hybrid Join 的 `BroadcastJoinExec`）和 `AggExec`。
    - 如果聚合阶段内存水位突破 L1（80%），`RuntimeSpillCoordinator` 精准选中最大内存消费者，将其压缩溢写到闲置的 JVM 堆内执行内存（`OnHeapSpill`）；若堆内也告急，Spark `TaskMemoryManager` 记账并触发回调，由 `SparkOnHeapSpillManager` 通过 Spark `DiskBlockManager`（或堆内一开始即满时由 Rust `FileSpill`）将数据刷写到本地磁盘，稳稳跑完。
@@ -228,7 +228,7 @@ GROUP BY u.city;
 
 ### 1. 公开基准与生产环境的典型收益区间
 
-结合快手公开的 Blaze/Auron 生产落地实践分享，以及项目仓库内公开的 TPC-DS 基准测试报告：
+结合快手公开的 Blaze/Auron 生产落地实践分享，以及项目仓库内公开的 TPC-DS（国际标准大数据决策支持复杂查询基准测试集）基准测试报告：
 
 - **端到端查询耗时**：包含多表 Join、大分组聚合、排序与宽表扫描的典型数仓 ETL 和分析查询，在公开生产报告与 TPC-DS 测试中通常可获得 **2 倍至 4 倍** 的加速比；部分纯计算密集型算子（如高基数哈希聚合、宽表外部排序、复杂 JSON 提取）单算子收益更为显著。
 - **集群 CPU 核时消耗**：由于大幅减少了 `UnsafeRow` 反序列化、Java 临时对象分配与 GC 停顿，配合高压缩比的列式原生 Shuffle，公开生产落地案例中整体 CPU 核时消耗普遍可降低 **30% 至 50%**（具体收益高度取决于查询计算占比、I/O 比例及 UDF 回退率）。

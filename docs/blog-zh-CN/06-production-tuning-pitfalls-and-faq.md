@@ -10,7 +10,7 @@
 
 上线 Auron 踩过的第一大坑，90% 以上都源于**沿用了原版 JVM Spark 的“大堆内、小堆外”内存配法**。
 
-在原版 Spark 里，大家习惯把一个 16 GB 容器配成 `executor.memory = 14g`、`memoryOverhead = 2g`（Spark 默认 `memoryOverhead` 仅为 `max(384 MB, 0.1 × executor.memory)`，在 K8s 非 JVM 模式下为 `0.4`）。如果直接拿这套配置跑 Auron，由于 Rust 算子全部吃的是 `memoryOverhead` 里的堆外空间，2 GB 的堆外空间根本施展不开，不仅会高频触发溢写，还极易因为未记账内存或分配器碎片导致容器被强杀——在 **Kubernetes / 严格 cgroup 环境下通常表现为 `OOMKilled`（Exit Code 137）**，而在 **YARN 默认物理内存监控下则通常表现为诊断信息 `running beyond physical memory limits`（容器状态 `-104` / 进程退出码 `143` SIGTERM）**！
+在原版 Spark 里，大家习惯把一个 16 GB 容器配成 `executor.memory = 14g`、`memoryOverhead = 2g`（Spark 默认 `memoryOverhead` 仅为 `max(384 MB, 0.1 × executor.memory)`，在 K8s 非 JVM 模式下为 `0.4`）。如果直接拿这套配置跑 Auron，由于 Rust 算子全部吃的是 `memoryOverhead` 里的堆外空间，2 GB 的堆外空间根本施展不开，不仅会高频触发溢写，还极易因为未记账内存或分配器碎片导致容器被强杀——在 **Kubernetes / 严格 cgroup 环境下通常表现为 `OOMKilled`（Exit Code 137）**，而在 **YARN 默认物理内存监控下则通常表现为诊断信息 `running beyond physical memory limits`（容器状态 `-104` / 进程退出码 `143`，对应 Linux 终止信号 SIGTERM）**！
 
 ### 1. Auron 底层真实的内存划分公式
 
@@ -124,7 +124,7 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 | `spark.auron.hybrid.join.rows.threshold` | `100000000`（1 亿） | 触发 Hybrid Join 退化的构建端行数门槛 |
 | `spark.auron.hybrid.join.mem.threshold` | `134217728`（128 MB） | 触发 Hybrid Join 退化的哈希表内存门槛，小容器可下调至 `64 MB` |
 | `spark.auron.hybrid.join.group.mem.threshold` | `16777216`（16 MB） | Hybrid Join 每次加载处理的桶组目标内存上限 |
-| `spark.auron.forceShuffledHashJoin` | `false` | 强制将所有 SMJ 替换为 SHJ（仅用于基准对比压测，生产勿全局开启） |
+| `spark.auron.forceShuffledHashJoin` | `false` | 强制将所有 SMJ 替换为 SHJ（ShuffledHashJoin，Shuffle 哈希连接；仅用于基准对比压测，生产勿全局开启） |
 | `spark.auron.partialAggSkipping.enable` | `true` | 开启高基数 Partial 聚合智能跳过 |
 | `spark.auron.partialAggSkipping.ratio` | `0.9` | 唯一 Key 占比超过 90% 时跳过 Partial 聚合 |
 | `spark.auron.partialAggSkipping.minRows` | `batchSize × 5` | 采样判定跳过前的最少处理行数（默认 50000 行） |
@@ -134,9 +134,9 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 
 | 配置项 | 默认值 | 作用与生产调优建议 |
 | :--- | :--- | :--- |
-| `spark.auron.parquet.enable.pageFiltering` | `false` | 开启 Parquet 页级过滤（需文件带 Page Index），高选择性过滤查询收益明显 |
+| `spark.auron.parquet.enable.pageFiltering` | `false` | 开启 Parquet 页级过滤（需文件带 Page Index 页级最小/最大值索引），高选择性过滤查询收益明显 |
 | `spark.auron.parquet.enable.bloomFilter` | `false` | 开启 Parquet 内置布隆过滤器加速等值点查 |
-| `spark.auron.parquet.maxOverReadSize` | `16384`（16 KB） | 合并相邻小列块 I/O 时的最大允许过读字节数，对象存储（S3/OSS）可适当调大 |
+| `spark.auron.parquet.maxOverReadSize` | `16384`（16 KB） | 合并相邻小列块 I/O 时的最大允许过读字节数，云对象存储（如 AWS S3 / 阿里云 OSS）可适当调大 |
 | `spark.auron.numParallelScanFiles` | `1` | 单 Task 并发扫描文件数，海量小文件表可调至 `2 ～ 4` 重叠 I/O 延迟 |
 | `spark.auron.orc.batchSize` | 同 `batchSize` | ORC 原生读取单批行数。含超大 String/Binary 列的 ORC 表调小至 `1024` 防 32 位偏移溢出 |
 | `spark.auron.orc.timestamp.use.microsecond` | `false` | ORC 时间戳是否按微秒精度读取（默认毫秒） |
@@ -251,7 +251,7 @@ Apache Auron 在 Spark 中所有配置键均自动带 `spark.` 前缀（`SparkAu
 - **`grouped_fused`**：Rust 侧通过 `Callback::Fused` 将 3 个相邻回退表达式打包成**唯一一次 JNI 回调**，JVM 侧动态生成 Java 字节码，在单次批循环内**直接读写 Arrow 向量**（免去行转换），并自动开启**公共子表达式消除（CSE）**，将回退开销压到极限。
 
 ### Q10：有没有“绝对不应该强上 Auron”的场景？
-**答**：有四类典型场景收益甚微甚至可能负优化：（1）总耗时不到 2 秒、数据量仅几 MB 的极短微批或元数据命令；（2）纯存储/网络带宽受限、几乎无过滤聚合的 `SELECT *` 搬运任务；（3）90% CPU 耗时卡在单个极重 Python UDF 或外部 HTTP/RPC 远程调用的业务逻辑；（4）需要压缩写出 ORC 文件的纯写任务（原生 ORC Writer 当前暂不支持压缩，默认已回退给 Spark 写出）。
+**答**：有四类典型场景收益甚微甚至可能负优化：（1）总耗时不到 2 秒、数据量仅几 MB 的极短微批或元数据命令；（2）纯存储/网络带宽受限、几乎无过滤聚合的 `SELECT *` 搬运任务；（3）90% CPU 耗时卡在单个极重 Python UDF 或外部 HTTP / RPC（远程过程调用）接口调用的业务逻辑；（4）需要压缩写出 ORC 文件的纯写任务（原生 ORC Writer 当前暂不支持压缩，默认已回退给 Spark 写出）。
 
 ---
 

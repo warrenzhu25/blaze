@@ -15,11 +15,11 @@
 在几乎所有中大型互联网与金融企业的数据平台上，**Apache Spark** 和 **Apache Flink** 都是不可或缺的“左右护法”：
 
 - **Spark** 稳居离线数仓 ETL、海量历史回溯与多表复杂分析的霸主地位；
-- **Flink** 统治实时流计算（秒级大屏、实时风控特征、CDC 入湖），同时依托 Flink Batch 模式，越来越多地承担“流批一体”的批处理作业。
+- **Flink** 统治实时流计算（秒级大屏、实时风控特征、CDC 数据库变更数据捕获入湖），同时依托 Flink Batch 模式，越来越多地承担“流批一体”的批处理作业。
 
 耐人寻味的是，尽管两者的上层调度模型与作业形态迥异，它们在单机物理执行层面却共用着**一模一样的 JVM 病根**：行式数据布局缓存利用率低、缺乏 SIMD 向量化吞吐、以及高并发下的对象膨胀与 GC 停顿。
 
-过去几年，行业里为了给不同引擎做原生加速，普遍走的是“烟囱式”路线：给 Spark 维护一套加速器，给 Presto 另起炉灶维护一套 C++ Prestissimo，给 Flink 再从零开发一套原生插件。对企业的基础设施团队而言，这是极高昂的重复劳动——**同样的 Parquet/ORC 扫描优化、同样的 SIMD JSON/日期函数实现、同样的内存防 OOM 溢写调度，要在两三套完全不同的代码库里写三遍、修三遍 Bug、跟进三套发版周期**！
+过去几年，行业里为了给不同引擎做原生加速，普遍走的是“烟囱式”路线：给 Spark 维护一套加速器，给开源交互式 SQL 引擎 Presto 另起炉灶维护一套 C++ 原生引擎 Prestissimo（基于 Velox），给 Flink 再从零开发一套原生插件。对企业的基础设施团队而言，这是极高昂的重复劳动——**同样的 Parquet/ORC 扫描优化、同样的 SIMD JSON/日期函数实现、同样的内存防 OOM 溢写调度，要在两三套完全不同的代码库里写三遍、修三遍 Bug、跟进三套发版周期**！
 
 ### 2. 什么是 Java SPI（Service Provider Interface）解耦模式？
 
@@ -29,11 +29,11 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 
 - 核心层只定义**抽象接口**（比如 `AuronAdaptor`），声明“我需要宿主引擎告诉我怎么读配置、怎么拿当前线程上下文、怎么申请本地溢写文件、怎么加载动态库”；
 - 每个具体引擎的适配包（`spark-extension` 或 `auron-flink-extension`）各自编写实现类，并在 JAR 包的 `META-INF/services/` 目录下放一个纯文本声明文件；
-- 运行时，`ServiceLoader` 会枚举类路径上**所有**声明的 `AuronAdaptorProvider` 实现，而 `AuronAdaptor.getInstance()` 会选取**首个发现的 Provider**完成初始化（因此部署时切勿把 Spark 扩展包与 Flink 扩展包同时混放进同一个 Classpath）。核心层代码里连一行 `import org.apache.spark.*` 或 `import org.apache.flink.*` 都不需要出现！
+- 运行时，`ServiceLoader` 会枚举类路径上**所有**声明的 `AuronAdaptorProvider` 实现，而 `AuronAdaptor.getInstance()` 会选取**首个发现的 Provider**完成初始化（因此部署时切勿把 Spark 扩展包与 Flink 扩展包同时混放进同一个 Classpath 类加载路径）。核心层代码里连一行 `import org.apache.spark.*` 或 `import org.apache.flink.*` 都不需要出现！
 
 ### 3. 镜像对比：Gluten 的“一前端多后端” vs Auron 的“多前端一内核”
 
-如果把 Apache Gluten（注：Gluten 近期也在孵化基于 velox4j 的实验性 Flink 路径，但当前主线仍是 Spark）和 Apache Auron 的抽象方向放在一起对照，会发现两者构成了极具代表性的架构对比：
+如果把 Apache Gluten（注：Gluten 近期也在孵化基于 Velox Java 绑定库 velox4j 的实验性 Flink 路径，但当前主线仍是 Spark）和 Apache Auron 的抽象方向放在一起对照，会发现两者构成了极具代表性的架构对比：
 
 ```text
   [ Apache Gluten: 一对多后端 ]       [ Apache Auron: 多前端一内核 ]
@@ -68,7 +68,7 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 打开 `auron-core` 的职责清单，你会发现它把跨语言通信最脏最累的活全部包圆了：
 
 - **`JniBridge`**：统一的 JNI 原生方法声明（`callNative`、`nextBatch`、`finalizeNative`、`onExit`）、全局资源表（`putResource` / `getResource`，供 `FFIReaderExec` 和 RSS 写入器跨界按 ID 取对象）、以及 Rust 回调读取配置与线程上下文的静态入口；
-- **`AuronCallNativeWrapper`**：统一的原生执行生命周期包装器，负责懒加载 `libauron` 动态库、注册 JVM ShutdownHook、封装 `loadNextBatch` 的 Arrow FFI 零拷贝导入与异常检查；
+- **`AuronCallNativeWrapper`**：统一的原生执行生命周期包装器，负责懒加载 `libauron` 动态库、注册 JVM ShutdownHook（进程退出前自动清理钩子）、封装 `loadNextBatch` 的 Arrow FFI 零拷贝导入与异常检查；
 - **`AuronConfiguration`**：引擎无关的核心配置基类（如 `auron.batchSize`、`auron.memoryFraction`、`auron.tokio.worker.threads.per.cpu`、双水位 `watermarkL1/L2`、`maxSpillingConsumers`），子类只需把它们映射到各自的配置体系（Spark 加上 `spark.` 前缀读取 `SparkConf`/`SQLConf`，Flink 读取 `Configuration`）；
 - **统一扩展接口**：`OnHeapSpillManager`（堆内溢写管理器接口）与 `AuronUDFWrapperContext`（原位 UDF 回调上下文接口）。
 
@@ -114,7 +114,7 @@ Java 标准库内置的 **SPI（`java.util.ServiceLoader`）** 是最经典的�
 
 1. **图级算子链融合（`AuronOperatorFusionProcessor`）**：Flink 的物理执行图由 `ExecNode` 组成。`AuronStreamPlanner` 安装了图级处理器 `AuronOperatorFusionProcessor`，它会扫描整张 `ExecNodeGraph`，把连续支持原生执行的算子（如 `KafkaScan`、`Calc`、`Agg` 等）通过 `FlinkNodeConverterFactory` 和 `NativePlanFusionBuilder` 合并成一个原生融合算子，直接编码成与 Spark 完全一致的 `PhysicalPlanNode` Protobuf。
 2. **原生数据源与引擎前缀函数隔离**：`auron.proto` 中编号 26 的 **`KafkaScanExecNode`** 正是为 Flink 准备的原生 Kafka 扫描算子。而在函数层（`datafusion-ext-functions`），为避免 Spark SQL 与 Flink SQL 的细微语义互相污染，Auron 采用**引擎前缀命名隔离**——Spark 专有函数以 `Spark_*` 开头，Flink 专有函数以 `Flink_*` 开头（如 `Flink_UnixTimestamp`、`Flink_UnixTimestampNow`）。
-3. **流式语义边界与演进现状**：与离线批处理不同，Flink 流计算还涉及 **Keyed State 状态后端、Checkpoint/Savepoint 精确一次容错、Watermark 事件时间与 Retraction（回撤流 `RowKind`）**，且在原生与 JVM 算子边界存在 Flink `RowData ↔ Arrow` 的行转列/列转行成本。因此，目前 Spark 仍是 Auron 在超大规模生产集群中的绝对主力；而 `auron-flink-extension` 已跑通从 Planner 融合到 `libauron` 执行的完整闭环，当前重点覆盖批模式及无状态/微批友好的 `Calc`、`Agg`、`KafkaScan` 场景，复杂的有状态流式 Checkpoint 与全量 Changelog 回撤仍处于持续演进阶段。
+3. **流式语义边界与演进现状**：与离线批处理不同，Flink 流计算还涉及 **Keyed State（按 Key 分区维护的流式状态后端）、Checkpoint/Savepoint（周期性容错检查点与手动升级保存点）精确一次容错、Watermark（事件时间水位线）与 Retraction（回撤流 `RowKind`）**，且在原生与 JVM 算子边界存在 Flink `RowData ↔ Arrow` 的行转列/列转行成本。因此，目前 Spark 仍是 Auron 在超大规模生产集群中的绝对主力；而 `auron-flink-extension` 已跑通从 Planner 融合到 `libauron` 执行的完整闭环，当前重点覆盖批模式及无状态/微批友好的 `Calc`、`Agg`、`KafkaScan` 场景，复杂的有状态流式 Checkpoint 与全量 Changelog（流式变更日志）回撤仍处于持续演进阶段。
 
 ---
 

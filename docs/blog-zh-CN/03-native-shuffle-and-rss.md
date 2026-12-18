@@ -21,13 +21,13 @@
 
 当任务规模扩大到 `2000 Map × 2000 Reduce` 时，总共会产生 **400 万个逻辑 Shuffle 块**！灾难随之而来：
 
-- **随机小 I/O 打爆磁盘**：如果单次 Shuffle 总量 2 TB，平均每个块只有 `2 TB ÷ 400 万 ≈ 500 KB`。成百上千个 Reduce 并发随机 Seek 读取几百 KB 的碎片块，机械硬盘瞬间 IOPS 见底，连 NVMe SSD 也会严重抖动；
-- **行式序列化 + GC 吞吐黑洞**：原生 Spark 在 Shuffle 边界必须把每行 `UnsafeRow` 经 Java/Kryo 序列化流写入缓冲区并压缩。由于同一列的数据在行存里被隔得很远，压缩率偏低，且序列化/反序列化在典型重 Shuffle 作业中常占掉可观的 CPU 时间；
+- **随机小 I/O 打爆磁盘**：如果单次 Shuffle 总量 2 TB，平均每个块只有 `2 TB ÷ 400 万 ≈ 500 KB`。成百上千个 Reduce 并发随机 Seek 读取几百 KB 的碎片块，机械硬盘瞬间 IOPS（每秒磁盘读写次数）见底，连 NVMe SSD（高速协议固态硬盘）也会严重抖动；
+- **行式序列化 + GC 吞吐黑洞**：原生 Spark 在 Shuffle 边界必须把每行 `UnsafeRow` 经 Java / Kryo（Java 高性能二进制序列化框架）序列化流写入缓冲区并压缩。由于同一列的数据在行存里被隔得很远，压缩率偏低，且序列化/反序列化在典型重 Shuffle 作业中常占掉可观的 CPU 时间；
 - **存算耦合引发 `FetchFailed` 雪崩**：只要有一台计算节点因为磁盘写满、硬件故障或云上 Spot 抢占式实例被回收而下线，它本地盘上保存的所有上游 Shuffle 文件瞬间丢失，导致下游几十个 Reduce Task 集体报 `FetchFailedException`，触发整个上游 Stage 大面积重算！
 
 ### 2. 什么是 RSS（Remote Shuffle Service，远程 Shuffle 服务）？
 
-为了根治本地盘 I/O 风暴和存算耦合，业界诞生了 **RSS（远程 Shuffle 服务）**，两大开源代表正是 **Apache Celeborn**（源自阿里云 EMR Remote Shuffle Service）和 **Apache Uniffle**（原 Firestorm）。
+为了根治本地盘 I/O 风暴和存算耦合，业界诞生了 **RSS（远程 Shuffle 服务）**，两大开源代表正是 **Apache Celeborn**（源自阿里云 EMR 云托管大数据平台的 Remote Shuffle Service）和 **Apache Uniffle**（原 Firestorm）。
 
 RSS 的核心思想极其直白——**把 Shuffle 中间数据彻底从计算节点剥离，推给专门的远端 Shuffle Worker 集群统一聚合存储**：
 
@@ -50,7 +50,7 @@ RSS 的核心思想极其直白——**把 Shuffle 中间数据彻底从计算�
 
 1. JVM 侧通过 Spark 原生的 `IndexShuffleBlockResolver` 拿到目标文件路径，构造临时路径 `.data.tmp` 和 `.index.tmp`；
 2. 将这两个路径填入上游原生计划树顶部的 `ShuffleWriterExecNode` Protobuf 节点中，调用 `NativeHelper.executeNativePlan(...)` 启动整条 Map Stage 原生流水线（注意：整个 Map 阶段的数据都在 Rust 里直接扫表、过滤、聚合后落盘，返回给 JVM 的是一个空迭代器！）；
-3. **两步提交兼容 Spark 大端 `.index` 协议**：Rust 写出的临时索引文件 `.index.tmp` 包含 `N + 1` 个 8 字节**小端序**累计偏移量（首个分区起始偏移恒为 `0`）。JVM 侧读取 `.index.tmp` 依次相减算出每个 Reduce 分区的准确长度 `partitionLengths`，随后调用 `Shims.get.commit(...)`（底层调用 Spark 原生 `IndexShuffleBlockResolver.writeMetadataFileAndCommit`）——**由 Spark 自己把最终 `.index` 文件重写为标准大端序（Big-Endian `N + 1` 个 `Long`）**并提交 `MapStatus`！正是这步两阶段提交，保证了 Auron 本地 Shuffle 与 Spark External Shuffle Service（ESS）和 AQE 分区统计完全兼容。
+3. **两步提交兼容 Spark 大端 `.index` 协议**：Rust 写出的临时索引文件 `.index.tmp` 包含 `N + 1` 个 8 字节**小端序**（低位字节存低地址）累计偏移量（首个分区起始偏移恒为 `0`）。JVM 侧读取 `.index.tmp` 依次相减算出每个 Reduce 分区的准确长度 `partitionLengths`，随后调用 `Shims.get.commit(...)`（底层调用 Spark 原生 `IndexShuffleBlockResolver.writeMetadataFileAndCommit`）——**由 Spark 自己把最终 `.index` 文件重写为标准大端序（Big-Endian，高位字节存低地址，`N + 1` 个 `Long`）**并提交 `MapStatus`！正是这步两阶段提交，保证了 Auron 本地 Shuffle 与 Spark External Shuffle Service（ESS，独立常驻的外部 Shuffle 服务）和 AQE 分区统计完全兼容。
 
 而在 Rust 内部，`ShuffleWriterExec` 会根据下游分区数智能分流：
 
@@ -87,7 +87,7 @@ Map 端省下了行序列化，到了 Reduce 端，Auron 如何避免 Spark 默�
 | 探测优先级 | 底层物理来源 | `BlockObject` 透传给 Rust 的内容 | 拷贝次数与性能优势 |
 | :--- | :--- | :--- | :--- |
 | **第 1 级：`FileSegment`** | 数据块就在本机磁盘（本地 Shuffle 块） | 仅透传 `(filePath, offset, length)` 三个标量 | **零 JVM 拷贝**：Rust `IpcReaderExec` 直接用系统调用 `File::open` + `seek` 直读内核页缓存 |
-| **第 2 级：`ByteBuffer`** | 底层已是 Netty `DirectByteBuffer` 或堆外块 | 直接透传 `DirectByteBuffer` 引用 | **零内存拷贝**：Rust 用 `jni_get_direct_buffer!` 直接拿到堆外裸指针切片解码 |
+| **第 2 级：`ByteBuffer`** | 底层已是 Netty（Java 高性能网络通信框架）`DirectByteBuffer` 或堆外块 | 直接透传 `DirectByteBuffer` 引用 | **零内存拷贝**：Rust 用 `jni_get_direct_buffer!` 直接拿到堆外裸指针切片解码 |
 | **第 3 级：`ReadableByteChannel`** | 远端网络流、加密流或特殊压缩流 | 包装为 Java `ReadableByteChannel` | **通用兜底**：Rust 按固定缓冲区批量 `read`，保证任意环境下绝不报错 |
 
 Rust 侧的 **`IpcReaderExec`** 拿到 `BlockObject` 迭代器后，通过 `IpcCompressionReader` 流式解压还原出一个个 Arrow `RecordBatch`（注：如果集群开启了 `spark.io.encryption.enabled=true` 传输加密，Spark 的 `serializerManager.wrapStream` 会套上加密流，此时拆包会自动落到第 3 级 `ReadableByteChannel` 兜底安全读取），再经过 `BatchCoalescer` 合并成标准大批次喂给下游算子。
@@ -149,7 +149,7 @@ Celeborn 客户端默认会对推送的数据再做一次 LZ4/Zstd 压缩。但 
 
 细心的读者可能会问：“数据在 Map Task 还没结束时就已经推给远端 RSS Worker 了，如果该 Task 中途失败重试或者触发了 Speculation（推测执行），不会读到重复脏数据吗？”
 
-答案靠的是 RSS 协议层的**Attempt 级去重与原子提交**：每次推送都携带了编码后的 `encodedAttemptId`（Celeborn）或 `taskAttemptId`（Uniffle）；只有当某个 Map Attempt 真正成功完成并向 RSS Master 发送 `mapperEnd` 确认提交后，该 Attempt 的分区数据才对 Reduce 端可见，失败或落败的 Attempt 块会被 Reduce 端直接过滤丢弃。
+答案靠的是 RSS 协议层的**Attempt（单次任务执行尝试）级去重与原子提交**：每次推送都携带了编码后的 `encodedAttemptId`（Celeborn）或 `taskAttemptId`（Uniffle）；只有当某个 Map Attempt 真正成功完成并向 RSS Master 发送 `mapperEnd` 确认提交后，该 Attempt 的分区数据才对 Reduce 端可见，失败或落败的 Attempt 块会被 Reduce 端直接过滤丢弃。
 
 此外，在内存规划上需留意：**RSS 客户端自身也有推送缓冲**（例如 Celeborn 的 Push Netty DirectBuffer 或 Uniffle 的 `WriteBufferManager`），它们分别占用 JVM 堆外 Direct Memory 或 JVM 堆内内存——这也正是第 04 篇 Auron 将 JVM `DirectByteBuffer` 计入逻辑内存水位分子的重要原因。
 
@@ -188,7 +188,7 @@ Celeborn 客户端默认会对推送的数据再做一次 LZ4/Zstd 压缩。但 
 
 ### 2. 适用边界与注意事项
 
-- **极小数据的轻量 Shuffle**：如果 Shuffle 总量只有几十 MB、分区数不到几十个，本地盘操作系统的 Page Cache 已经极快，强行切远程 RSS 反而会引入一次跨机网络往返，此时本地原生 Shuffle 往往更快。
+- **极小数据的轻量 Shuffle**：如果 Shuffle 总量只有几十 MB、分区数不到几十个，本地盘操作系统的 Page Cache（Linux 内核页缓存，将热文件缓存在空闲内存中）已经极快，强行切远程 RSS 反而会引入一次跨机网络往返，此时本地原生 Shuffle 往往更快。
 - **RSS 客户端与服务端版本强对齐**：Celeborn（0.5 vs 0.6）与 Uniffle 的网络协议和 `ShuffleClientImpl` 签名演进较快，编译和部署时必须使用与集群 RSS 服务端严格匹配的 `thirdparty/auron-celeborn-*` 或 `auron-uniffle` 适配包。
 - **Shuffle 压缩算法选择**：Auron 原生 Shuffle 复用 `spark.io.compression.codec`（默认 `lz4`）与 `spark.io.compression.zstd.level`（默认 `1`）。CPU 充裕、网络或 RSS 磁盘带宽紧张的集群，可切换为 `zstd`（Level 1～3）换取更低的网络与存储成本；CPU 吃紧的集群保持 `lz4` 吞吐最高。
 
